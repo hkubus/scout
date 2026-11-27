@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { connect as connectHttp2, type SecureClientSessionOptions } from 'node:http2';
 import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
-import { buildDiscordEmbed, buildNtfyPayload, isSafeNetworkHost, meetsMinimumPriority, notificationKey, notificationPriorityRank, parseNotificationPriority, priorityFromDiscount, publishNtfy, SCOUT_APP_DEALS_LINK, validateNtfyConfig, type NtfyConfig } from './notifications';
+import { DeliveryRejectedError, assertDeliveryResponse, buildDiscordEmbed, buildNtfyPayload, descriptionUnverifiedReason, isSafeNetworkHost, meetsMinimumPriority, notificationKey, notificationPriorityRank, parseNotificationPriority, priorityFromDiscount, publishNtfy, SCOUT_APP_DEALS_LINK, validateNtfyConfig, type NtfyConfig } from './notifications';
 import { SearchConfigError, buildMarketplaceSearchUrl, buildOlxCategoryFacetsUrl, buildOlxFriendlyLinksUrl, buildOlxSearchApiUrl, createAllegroLokalnieAdapter, createOlxJsonAdapter, createPublicAdapter, createVintedJsonAdapter, exponentialBackoff, isMarketplaceImageUrl, parseListingDescription, parseListingImageUrls, parseOfferPage, parseShippingAvailability, validateSearchUrl, type AllegroApiFetchResult, type ConnectorAdapter, type ConnectorPathReporter, type ListingAvailability, type Marketplace, type NormalizedListing, type OlxApiFetchResult, type OlxCategory, type OlxCategoryFacet, type OlxSearchPathParams, type SellerType, parseOlxCategoryFacets, type ListingDetailResult, type SellerListingsPage, allegroSellerProfileUrl, olxSellerListingsUrl, parseAllegroSellerProfile, parseOlxSellerListings, parseVintedWardrobe, vintedWardrobeUrl, parseOlxFriendlyLinks, resolveOlxSearchPath, type VintedApiFetchResult, type VintedPageFetchResult, olxDetailHint, setOlxDetailHint } from './marketplaces';
 import { MarketplaceSessionValidationError, SESSION_CHECK_URLS, classifySessionCheck, parseMarketplaceStorageState, type MarketplaceStorageState, type SessionCheckOutcome } from './marketplace-sessions';
 import { DEFAULT_DEEPSEEK_MODEL, classifyListingRelevanceWithDeepSeek, suggestVariantGroupsWithDeepSeek, writeResaleListingWithDeepSeek, legacyListingRelevanceInputHash, listingConditionMatchInputHash, listingDescriptionVerificationInputHash, listingNegotiabilityInputHash, listingVariantInputHash, listingRelevanceInputHash, listingTermMatchInputHash, normalizeOpenRouterModel, DeepSeekError, parseStoredListingDescriptionVerification, parseVerificationChecks, verifyListingDescriptionWithDeepSeek, type ListingDescriptionVerificationContext, type ListingRelevanceContext, type VerificationCheck } from './ai';
@@ -21,29 +21,38 @@ import { legacyTypoVariants, pickVariantBatch, typoVariantPairs, type TypoVarian
 import { isDamagedLabel, normalizeRequestedCondition } from './searchCondition';
 import { EMPTY_SEARCH_SOURCE, compactDuplicateNote, searchErrorKind, type ManualSearchDetailedResponse, type ManualSearchDetails, type ManualSearchListingDetail, type ManualSearchSourceDetail } from './mcpFormat';
 import { SearchCache, SearchQueueTimeoutError, SearchRuns, SearchStoppedError, manualSearchKey, searchScope, type SearchRunHandle, type SearchRunSettings } from './searchRuns';
-import { normalizeFilterText, parseIncludedExcluded, termMatches } from './text';
+import { excludedTermMatches, normalizeFilterText, parseIncludedExcluded, termMatches } from './text';
 import { matchQuality, matchQuery, type MatchCandidate, type QueryMatch } from './queryMatch';
 import { conditionClass, daysListed, groupOutcomes, MIN_OUTCOME_AGREED, priceDrops, shareOfAsking, titleSimilarity, type OutcomeRow } from './negotiation';
-import { AUTO_VARIANT_MIN_LISTINGS, OTHER_VARIANT_KEY, OTHER_VARIANT_LABEL, assignVariant, finalizeVariantSuggestions, parseVariantGroups, suggestVariantGroupsFromTitles, variantLabelFor, type VariantGroup, type VariantSample } from './variants';
+import { AUTO_VARIANT_MIN_LISTINGS, OTHER_VARIANT_KEY, OTHER_VARIANT_LABEL, VARIANT_RULES_VERSION, assignVariant, finalizeVariantSuggestions, parseVariantGroups, suggestVariantGroupsFromTitles, variantLabelFor, type VariantGroup, type VariantSample } from './variants';
 import { computeSaleBand, MIN_BAND_SAMPLES, type MarketBandSample } from './marketBand';
 import type { ListingVerificationFilter } from './deals';
 import { bucketDailyObservations, type MarketTrendObservation } from './marketTrend';
 import { DUPLICATE_FEED_DAYS, DUPLICATE_WINDOW_DAYS, findDuplicatePairs } from './duplicates';
 import { summarizeAnalytics, type AnalyticsRow } from './analytics';
 import { FLAGS_VERSION, accessoryFlag, flagsJson, listingFlags, mergeFlags, parseFlagsJson, storedListingFlags, type StoredListingFlagName } from './flags';
+import { PLAIN_VARIANT_RULE_MODEL, lacksQueryModelNumber, plainVariantMatch } from './aiRules';
 import type { AnalyticsAiQuality, AnalyticsData, AnalyticsMarketplaceRow, AnalyticsOverview, AnalyticsTriage, Connector, ConnectorRun, DailyDigestSettings, DashboardData, DealLabel, Listing, ListingAction, ListingDecision, ListingDescriptionVerification, ListingDetail, ListingDetailSnapshot, ListingDescriptionVerificationStatus, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketTrackedListing, MarketWatch, MarketWatchTrend, NotificationPriority, NotificationRecord, PriceHistoryPoint, SearchFilters, SearchSourceStatus, SearchTypoVariantStatus, SettingsData, VerificationComparison, VerificationTraceEntry, Watch, WatchAnalytics, WatchAnalyticsPoint, WatchAnalyticsSource, WatchDealCounts, WatchVariantStat, ResaleListingDraft, FlipImport, PriceReference, PriceReferenceFigure, PriceReferenceMatch, SaleBand, Comparables, ComparableListing, CompactListingDetail, DuplicateListing, ListingLiveCheck, ListingNegotiation, Relist, NegotiationFigures, NegotiationOutcome, NegotiationRole, PriceReferenceOutcomes, RecordedOutcome, AgentFlip, AgentFlips, ConversationResult, InboxResult, AgentListingVerification } from '../src/types';
-import { estimatedNetAtTypical, flipCost, flipNet, isFlipChannel, listingConditionFromLabel, normalizeFeePresets, suggestedListingPrice, type FeePresets } from '../src/profit';
+import { flipCost, flipNet, listingConditionFromLabel, normalizeFeePresets, suggestedListingPrice, type FeePresets, type ResaleBasis } from '../src/profit';
+import { ResaleContext } from './resale';
 import { vintedFeesNote } from '../src/listingSignals';
 import { compareStrongest } from '../src/listingRows';
 import type { ListingFlag, SearchDeal, SearchScoredAgainst } from '../src/types';
 import type { MatchKind } from './queryMatch';
+import { AppLog, type LogHistoryEntry } from './appLog';
+import { SNAPSHOT_IMAGE_SHRINK_BYTES, shrinkSnapshotImage } from './snapshotImages';
 
 type Database = any;
 type WatchRow = Record<string, any>;
 
 /** Settings key for the Flips page's seller-fee presets. */
 export const FEE_PRESETS_KEY = 'flip_fee_presets';
-type ListingRelevanceSearch = Pick<ListingRelevanceContext, 'query' | 'includedTerms' | 'excludedTerms'>;
+/** Settings key: the VARIANT_RULES_VERSION saved variant keys were last re-tagged with. */
+const VARIANT_RULES_SETTING = 'variant_rules_version';
+type ListingRelevanceSearch = Pick<ListingRelevanceContext, 'query' | 'includedTerms' | 'excludedTerms'> & {
+  /** The watch's variant groups; with them, titles that plainly name one skip the AI. */
+  variantGroups?: VariantGroup[];
+};
 type RelevanceFilterResult = {
   listings: NormalizedListing[];
   excluded: number;
@@ -72,6 +81,8 @@ type DealNotificationCandidate = {
   targetPrice?: number | null;
   /** Display-only resale estimate carried into the alert text. */
   estimatedNet?: number | null;
+  /** What the estimate assumes the item resells for, and why. */
+  resaleBasis?: ResaleBasis | null;
   /** Watch search terms naming the sought item; verification uses them to reject accessories/parts. */
   query?: string;
   includedTerms?: string;
@@ -84,10 +95,14 @@ type DealNotificationCandidate = {
 };
 
 /**
- * One description-check run: whether the deal may alert, and whether the
- * verdict came from one already stored (no AI call ran for it).
+ * One description-check run: whether the verdict cleared the alert (pass, a
+ * provider-outage fallback, no AI key), why it gave no verdict when it did
+ * not (unknown or fallback, see descriptionUnverifiedReason; such deals still
+ * alert, marked unverified), and whether the verdict came from one already
+ * stored (no AI call ran for it). Only a reject is neither allowed nor
+ * unverified, so only a reject holds the alert.
  */
-type DescriptionVerificationRun = { allowed: boolean; reused: boolean };
+type DescriptionVerificationRun = { allowed: boolean; reused: boolean; unverified: string | null };
 
 /** The description check's input for a candidate and its page's description; its hash keys every verdict cache. */
 function descriptionVerificationContext(candidate: DealNotificationCandidate, description: string | null): ListingDescriptionVerificationContext {
@@ -165,7 +180,12 @@ type DigestCandidateRow = {
   confidence: number;
   priority: NotificationPriority;
   observed_at: string;
+  /** The listing's description-check status when the digest is built. */
+  verification_status?: string | null;
 };
+
+/** A digest line's marker for a deal whose description check gave no verdict. */
+const digestUnverified = (row: DigestCandidateRow) => row.verification_status === 'unknown' || row.verification_status === 'fallback';
 
 const DEFAULT_DAILY_DIGEST_CONFIG: DailyDigestConfig = {
   enabled: false,
@@ -189,8 +209,14 @@ export const MATCH_VISIBILITY_MS = 12 * 60 * 60_000;
  * client pages past it with `page` instead of losing results silently.
  */
 const MANUAL_SEARCH_RESULT_CAP = 200;
-/** Consecutive failed scans of a marketplace before its connector backs off. */
+/** Consecutive failed scheduler ticks of a marketplace before its connector backs off. */
 const CONNECTOR_BACKOFF_AFTER_FAILURES = 2;
+/**
+ * Runs of one scheduler tick start within milliseconds (seconds on a loaded
+ * host); ticks are 30 s apart. Runs that started closer than this, and
+ * overlapped in time, are one tick for the backoff streak.
+ */
+const CONNECTOR_TICK_GAP_MS = 15_000;
 /**
  * Manual-search Jev checks, per source per page: at most this many uncached
  * Jev calls, and detail-page fetches for at most this many listings whose
@@ -213,6 +239,11 @@ const RESEARCH_TYPO_LEGACY = 1;
 const RESEARCH_TYPO_CURRENT = 2;
 /** Jev variant assignments a grouped watch may request per scan and source. */
 const VARIANT_JEV_BUDGET = 10;
+/** `jev_fuzzy_cache.decision` for a failed rescue call, retried after FUZZY_ERROR_RETRY_MS. */
+const FUZZY_ERROR_DECISION = 'error';
+const FUZZY_ERROR_RETRY_MS = 60 * 60_000;
+/** An unsure negotiability answer is not re-asked for the same text within this window. */
+const NEGOTIABILITY_UNSURE_TTL_MS = 14 * 24 * 60 * 60_000;
 /**
  * A standing deal that cannot alert (already alerted at this price, no due
  * channel or digest) is not re-verified while its stored verdict for the
@@ -220,6 +251,13 @@ const VARIANT_JEV_BUDGET = 10;
  * price drop, a higher priority, a new channel) verifies it as before.
  */
 const DESCRIPTION_VERIFICATION_FRESH_MS = 6 * 60 * 60_000;
+/**
+ * description_verification_cache rows younger than this answer a check on
+ * the same input hash without an AI call, after a fetch error or a missing
+ * description has overwritten the listing's own verdict slot. On the owner's
+ * data 152 of 153 same-listing repeats came back within 7 days.
+ */
+const DESCRIPTION_VERDICT_REUSE_MS = 7 * 24 * 60 * 60_000;
 /** Rolling window of ended listings that feed probable-sale bands. */
 const SALE_BAND_WINDOW_DAYS = 90;
 /** scout_price_reference prices at most this many matching candidates. */
@@ -298,8 +336,36 @@ const ONE_PIXEL_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABA
  * undici `fetch` is HTTP/1.1-only).
  */
 const MARKETPLACE_API_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-/** Scan-path log entries kept in memory for the Logs tab; pure diagnostics, never persisted. */
+/** Log entries kept in memory for the Logs tab; warnings and errors are also stored in app_log (appLog.ts). */
 const LOG_BUFFER_LIMIT = 500;
+/** A Jev fuzzy-rescue verdict is kept this long after it was last written. */
+const JEV_FUZZY_CACHE_DAYS = 90;
+/** Settings that track compactObservations: where an interrupted pass resumes, and when it finished. */
+const OBSERVATION_COMPACTION_CURSOR_KEY = 'observation_compaction_cursor';
+const OBSERVATION_COMPACTION_DONE_KEY = 'observation_compaction_done_at';
+// Rows in (?, ?] of the id range that sit strictly inside a run of one price
+// on one UTC day of their watch's history of their listing: both neighbours
+// (by observed_at, id) have the same price and day. scripts/bench/
+// perf-compact-observations.sql is the same rule with window functions.
+const REDUNDANT_OBSERVATIONS_DELETE = `DELETE FROM observations WHERE id IN (
+  SELECT c.id FROM (
+    SELECT o.id, o.price_pln, substr(o.observed_at, 1, 10) AS day,
+      (SELECT p.id FROM observations p INDEXED BY observations_watch_listing
+        WHERE p.watch_id = o.watch_id AND p.listing_id = o.listing_id AND (p.observed_at, p.id) < (o.observed_at, o.id)
+        ORDER BY p.observed_at DESC, p.id DESC LIMIT 1) AS prev_id,
+      (SELECT n.id FROM observations n INDEXED BY observations_watch_listing
+        WHERE n.watch_id = o.watch_id AND n.listing_id = o.listing_id AND (n.observed_at, n.id) > (o.observed_at, o.id)
+        ORDER BY n.observed_at, n.id LIMIT 1) AS next_id
+    FROM observations o WHERE o.id > ? AND o.id <= ?
+  ) AS c
+  JOIN observations prev ON prev.id = c.prev_id
+  JOIN observations next ON next.id = c.next_id
+  WHERE prev.price_pln = c.price_pln AND next.price_pln = c.price_pln
+    AND substr(prev.observed_at, 1, 10) = c.day AND substr(next.observed_at, 1, 10) = c.day
+)`;
+/** Settings that track shrinkStoredSnapshotImages. */
+const SNAPSHOT_IMAGE_SHRINK_CURSOR_KEY = 'snapshot_image_shrink_cursor';
+const SNAPSHOT_IMAGE_SHRINK_DONE_KEY = 'snapshot_image_shrink_done_at';
 
 /**
  * Jev relevance and fuzzy-rescue judgments are independent network round trips,
@@ -606,6 +672,13 @@ export function dueWatchSources(
  * later); sources that were not due keep their existing time. The watch-wide
  * next_scan_at is the earliest source time, so the scheduler wakes the watch
  * exactly when its next marketplace is ready.
+ *
+ * A scanned source advances from the time it was due, not from when the scan
+ * finished, so the 30 s scheduler tick and the scan's own duration do not
+ * stretch every interval: a 7 min watch runs every 7 min, not 7.5. When that
+ * time has already passed (a scan late by more than an interval, a night or
+ * day boundary in between) or the source was not due yet (Scan now), it
+ * advances from the finish as before.
  */
 export function nextWatchScanSchedule(options: {
   sources: Marketplace[];
@@ -622,6 +695,12 @@ export function nextWatchScanSchedule(options: {
     const interval = options.intervals[source] ?? 5;
     if (scannedSet.has(source)) {
       let next = nextWatchScanAt(options.finishedAt, interval, options.nightIntervalMinutes);
+      const due = options.prior[source] ? Date.parse(options.prior[source] as string) : Number.NaN;
+      const finished = Date.parse(options.finishedAt);
+      if (Number.isFinite(due) && due <= finished) {
+        const fromDue = nextWatchScanAt(new Date(due).toISOString(), interval, options.nightIntervalMinutes);
+        if (Date.parse(fromDue) > finished) next = fromDue;
+      }
       const backoffUntil = options.backoff?.[source];
       if (backoffUntil && Date.parse(backoffUntil) > Date.parse(next)) next = backoffUntil;
       nextBySource[source] = next;
@@ -633,6 +712,35 @@ export function nextWatchScanSchedule(options: {
   }
   const nextScanAt = Object.values(nextBySource).sort()[0] ?? nextWatchScanAt(options.finishedAt, 5, options.nightIntervalMinutes);
   return { nextBySource, nextScanAt };
+}
+
+/**
+ * How many scheduler ticks in a row a marketplace has failed, newest first.
+ * `runs` are its finished ok/error runs, newest start first. Runs that
+ * started within CONNECTOR_TICK_GAP_MS of the next newer one while it was
+ * still running are the same tick: several watches failing together is one
+ * failure, and any ok run in a tick makes the tick ok. A run that started
+ * after the previous one finished (a retry, a forced scan) is its own tick.
+ */
+export function connectorFailedTicks(runs: Array<{ status: string; startedAt: string; finishedAt: string | null }>, tickGapMs = CONNECTOR_TICK_GAP_MS) {
+  let ticks = 0;
+  let tickFailed = true;
+  // Start of the next newer run, NaN before the first.
+  let newerStarted = Number.NaN;
+  for (const run of runs) {
+    const started = Date.parse(run.startedAt);
+    const finished = run.finishedAt ? Date.parse(run.finishedAt) : Number.NaN;
+    const sameTick = Number.isFinite(newerStarted) && Number.isFinite(started) && newerStarted - started < tickGapMs
+      && !(Number.isFinite(finished) && finished <= newerStarted);
+    if (!sameTick) {
+      if (ticks > 0 && !tickFailed) break;
+      ticks += 1;
+      tickFailed = true;
+    }
+    if (run.status !== 'error') tickFailed = false;
+    if (Number.isFinite(started)) newerStarted = started;
+  }
+  return tickFailed ? ticks : ticks - 1;
 }
 
 const nowIso = () => new Date().toISOString();
@@ -936,6 +1044,7 @@ export class ScoutService {
   private readonly schedulerOwner = `scheduler-${process.pid}-${randomBytes(8).toString('hex')}`;
   private logSequence = 0;
   private readonly logBuffer: LogEntry[] = [];
+  private readonly appLog: AppLog;
   private readonly searchRuns: SearchRuns<ManualSearchPart, ManualSearchPart[]>;
   private readonly searchDeadlineDefaultMs: number;
   private readonly searchCache = new SearchCache<ManualSearchPart[]>({ ttlMs: searchCacheMs(), entries: SEARCH_CACHE_ENTRIES });
@@ -943,6 +1052,7 @@ export class ScoutService {
   constructor(db: Database, emit: (event: string, payload: unknown) => void, dependencies: ScoutServiceDependencies = {}) {
     this.db = db;
     this.emit = emit;
+    this.appLog = new AppLog(db);
     this.searchRuns = new SearchRuns({ slots: MANUAL_SEARCH_SLOTS, deadlineMs: searchDeadlineMs(), maxRunMs: searchMaxRunMs(), ...dependencies.manualSearch });
     this.searchDeadlineDefaultMs = dependencies.manualSearch?.deadlineMs ?? searchDeadlineMs();
     // Per-listing AI calls from scans, searches and checks share one cap.
@@ -1077,6 +1187,7 @@ export class ScoutService {
     const entry: LogEntry = { id: ++this.logSequence, at: nowIso(), level, scope, message };
     this.logBuffer.push(entry);
     if (this.logBuffer.length > LOG_BUFFER_LIMIT) this.logBuffer.splice(0, this.logBuffer.length - LOG_BUFFER_LIMIT);
+    this.appLog.record(entry);
     if (level === 'error') console.error(`[${scope}] ${message}`);
     else console.info(`[${scope}] ${message}`);
     this.emit('log', entry);
@@ -1084,6 +1195,16 @@ export class ScoutService {
 
   logs(): LogEntry[] {
     return [...this.logBuffer].reverse();
+  }
+
+  /**
+   * The log buffer plus up to `storedLimit` stored warnings and errors it no
+   * longer holds (from before a restart, or pushed out of the buffer), newest
+   * first. For the debug API and the improvement export; the Logs tab keeps
+   * reading logs().
+   */
+  logHistory(storedLimit = 500): LogHistoryEntry[] {
+    return this.appLog.history(this.logBuffer, storedLimit);
   }
 
   /** Runtime diagnostics (memory, fetch body discards) surfaced through the same log buffer and SSE stream as scan logs. */
@@ -1172,6 +1293,23 @@ export class ScoutService {
   /** The operator's seller-fee presets from the Flips page, for resale estimates. */
   private feePresets(): FeePresets {
     return normalizeFeePresets(parseJson<unknown>(this.getSetting(FEE_PRESETS_KEY), {}));
+  }
+
+  /**
+   * What the display-only resale basis reads, for one request: fee presets
+   * now, sold flips, watch filters and research bands on first use.
+   */
+  private resaleContext() {
+    return new ResaleContext(this.feePresets(), {
+      flips: () => (this.stmt('SELECT title, watch_id, sold_on, sale_price_pln FROM flips WHERE sold_on IS NOT NULL AND sale_price_pln > 0').all() as Array<{ title: string; watch_id: string | null; sold_on: string; sale_price_pln: number }>)
+        .map((flip) => ({ title: String(flip.title), watchId: flip.watch_id === null ? null : String(flip.watch_id), soldOn: String(flip.sold_on), salePrice: Number(flip.sale_price_pln) })),
+      watches: () => (this.stmt('SELECT id, query, included_terms, excluded_terms, variant_groups_json, reference_market_watch_id FROM watches').all() as WatchRow[])
+        .map((watch) => ({ id: String(watch.id), query: String(watch.query ?? ''), includedTerms: String(watch.included_terms ?? ''), excludedTerms: String(watch.excluded_terms ?? ''), groups: parseVariantGroups(watch.variant_groups_json), referenceId: watch.reference_market_watch_id ? String(watch.reference_market_watch_id) : null })),
+      band: (referenceId) => {
+        const band = this.referenceBand(referenceId);
+        return { p25: band.eligibleCount >= MIN_BAND_SAMPLES ? band.p25 : null, samples: band.eligibleCount };
+      },
+    });
   }
 
   private setSetting(key: string, value: string) {
@@ -1279,15 +1417,17 @@ export class ScoutService {
     };
   }
 
+  /** `startedAt` is Date.now() before the AI call, so duration_ms includes limiter queue wait and any vision tiebreak. */
   private logJevLive(
-    task: 'relevance' | 'verification' | 'term-match' | 'negotiability' | 'condition' | 'variant',
+    task: 'relevance' | 'verification' | 'term-match' | 'negotiability' | 'condition' | 'variant' | 'checks',
     inputHash: string,
     live: NonNullable<ReturnType<ScoutService['jevLiveConfig']>>,
+    startedAt: number,
     jev: { jevAnswer?: unknown; jevConfidence?: number | null; jevUnsure?: boolean; jevError?: string | null },
     vision?: { visionVerdict?: string | null; visionConfidence?: number | null; visionImagesSeen?: number | null; visionError?: string | null },
   ) {
     this.logJevShadow({
-      task, inputHash, jevModel: live.jevModel,
+      task, inputHash, jevModel: live.jevModel, startedAt,
       jevAnswer: jev.jevAnswer, jevConfidence: jev.jevConfidence, jevUnsure: jev.jevUnsure, jevError: jev.jevError,
       deepseekDecision: null, agreement: null,
       visionVerdict: vision?.visionVerdict, visionConfidence: vision?.visionConfidence,
@@ -1297,9 +1437,11 @@ export class ScoutService {
   }
 
   private logJevShadow(row: {
-    task: 'relevance' | 'verification' | 'term-match' | 'negotiability' | 'condition' | 'variant';
+    task: 'relevance' | 'verification' | 'term-match' | 'negotiability' | 'condition' | 'variant' | 'checks';
     inputHash: string;
     jevModel: string;
+    /** Date.now() before the call; stored as duration_ms. */
+    startedAt: number;
     jevAnswer?: unknown;
     jevConfidence?: number | null;
     jevUnsure?: boolean;
@@ -1313,8 +1455,8 @@ export class ScoutService {
     note?: string | null;
   }) {
     try {
-      this.stmt(`INSERT INTO jev_shadow_log (created_at, task, input_hash, jev_model, jev_answer_json, jev_confidence, jev_unsure, jev_error, deepseek_decision, agreement, vision_verdict, vision_confidence, vision_images_seen, vision_error, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      this.stmt(`INSERT INTO jev_shadow_log (created_at, task, input_hash, jev_model, jev_answer_json, jev_confidence, jev_unsure, jev_error, deepseek_decision, agreement, vision_verdict, vision_confidence, vision_images_seen, vision_error, note, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         nowIso(),
         row.task,
         row.inputHash,
@@ -1330,6 +1472,7 @@ export class ScoutService {
         row.visionImagesSeen ?? null,
         row.visionError?.slice(0, 500) ?? null,
         row.note?.slice(0, 500) ?? null,
+        Number.isFinite(row.startedAt) ? Math.max(0, Date.now() - row.startedAt) : null,
       );
     } catch {
       // Shadow logging must never break scans; a missing table (migration not
@@ -1350,12 +1493,13 @@ export class ScoutService {
     shadow: NonNullable<ReturnType<ScoutService['jevShadowConfig']>>,
   ) {
     void (async () => {
+      const startedAt = Date.now();
       let judgment: JevRelevanceJudgment;
       try {
         judgment = await classifyListingRelevanceWithJev(context, { apiKey: shadow.apiKey, model: shadow.jevModel });
       } catch (error) {
         this.logJevShadow({
-          task: 'relevance', inputHash, jevModel: shadow.jevModel,
+          task: 'relevance', inputHash, jevModel: shadow.jevModel, startedAt,
           jevError: error instanceof Error ? error.message : String(error),
           deepseekDecision: deepseekRelevant === null ? 'unknown' : deepseekRelevant ? 'relevant' : 'irrelevant',
         });
@@ -1365,7 +1509,7 @@ export class ScoutService {
       const agreement = deepseekRelevant === null ? null : (judgment.relevant ? 'relevant' : 'irrelevant') === deepseekDecision;
       if (!judgment.unsure) {
         this.logJevShadow({
-          task: 'relevance', inputHash, jevModel: shadow.jevModel,
+          task: 'relevance', inputHash, jevModel: shadow.jevModel, startedAt,
           jevAnswer: judgment, jevConfidence: judgment.p, jevUnsure: false,
           deepseekDecision, agreement,
         });
@@ -1377,7 +1521,7 @@ export class ScoutService {
           { apiKey: shadow.apiKey, model: shadow.visionModel },
         );
         this.logJevShadow({
-          task: 'relevance', inputHash, jevModel: shadow.jevModel,
+          task: 'relevance', inputHash, jevModel: shadow.jevModel, startedAt,
           jevAnswer: judgment, jevConfidence: judgment.p, jevUnsure: true,
           deepseekDecision, agreement,
           visionVerdict: vision.relevant ? 'relevant' : 'irrelevant',
@@ -1385,7 +1529,7 @@ export class ScoutService {
         });
       } catch (error) {
         this.logJevShadow({
-          task: 'relevance', inputHash, jevModel: shadow.jevModel,
+          task: 'relevance', inputHash, jevModel: shadow.jevModel, startedAt,
           jevAnswer: judgment, jevConfidence: judgment.p, jevUnsure: true,
           deepseekDecision, agreement,
           visionError: error instanceof Error ? error.message : String(error),
@@ -1408,26 +1552,27 @@ export class ScoutService {
     shadow: NonNullable<ReturnType<ScoutService['jevShadowConfig']>>,
   ) {
     void (async () => {
+      const startedAt = Date.now();
       let judgment: JevVerificationJudgment;
       try {
         judgment = await verifyListingDescriptionWithJev(context, { apiKey: shadow.apiKey, model: shadow.jevModel });
       } catch (error) {
         await this.shadowVisionVerification(context, inputHash, deepseekDecision, galleryImageUrls, shadow, {
-          jevModel: shadow.jevModel, jevError: error instanceof Error ? error.message : String(error),
+          jevModel: shadow.jevModel, startedAt, jevError: error instanceof Error ? error.message : String(error),
         });
         return;
       }
       const agreement = judgment.decision === deepseekDecision;
       if (!judgment.unsure) {
         this.logJevShadow({
-          task: 'verification', inputHash, jevModel: shadow.jevModel,
+          task: 'verification', inputHash, jevModel: shadow.jevModel, startedAt,
           jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: false,
           deepseekDecision, agreement,
         });
         return;
       }
       await this.shadowVisionVerification(context, inputHash, deepseekDecision, galleryImageUrls, shadow, {
-        jevModel: shadow.jevModel, jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true,
+        jevModel: shadow.jevModel, startedAt, jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true,
         agreement,
       });
     })().catch(() => { /* shadow path never rejects */ });
@@ -1439,7 +1584,7 @@ export class ScoutService {
     deepseekDecision: string,
     galleryImageUrls: string[],
     shadow: NonNullable<ReturnType<ScoutService['jevShadowConfig']>>,
-    jev: { jevModel: string; jevAnswer?: unknown; jevConfidence?: number | null; jevUnsure?: boolean; jevError?: string | null; agreement?: boolean | null },
+    jev: { jevModel: string; startedAt: number; jevAnswer?: unknown; jevConfidence?: number | null; jevUnsure?: boolean; jevError?: string | null; agreement?: boolean | null },
   ) {
     try {
       const vision = await verifyListingDescriptionWithVision(
@@ -1466,18 +1611,21 @@ export class ScoutService {
    * falls back to its lean (cached as a decisive verdict so repeat scans
    * reuse it); a Jev failure stays 'unknown' (kept, like the legacy path).
    * Vision escalation is reserved for high-priority description verification,
-   * never for filter-only relevance — the relevance unsure rate (~88% in
-   * production) made every filtered listing cost 2 Jev calls plus vision.
+   * never for filter-only relevance: the judgment reads no URL or photo, so a
+   * verdict belongs to its input hash and is reused across listings. The
+   * unsure band (0.4–0.6) held 4.41% of live relevance calls on the
+   * 2026-11 improvement export.
    */
   private async decideRelevanceLive(
     context: ListingRelevanceContext,
     inputHash: string,
     live: NonNullable<ReturnType<ScoutService['jevLiveConfig']>>,
   ): Promise<{ relevant: boolean; status: 'relevant' | 'irrelevant' | 'unknown'; reason: string; error?: string }> {
+    const startedAt = Date.now();
     try {
       const judgment = await this.jevRelevance(context, { apiKey: live.apiKey, model: live.jevModel });
       const status: 'relevant' | 'irrelevant' = judgment.relevant ? 'relevant' : 'irrelevant';
-      this.logJevLive('relevance', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.p, jevUnsure: judgment.unsure });
+      this.logJevLive('relevance', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.p, jevUnsure: judgment.unsure });
       if (!judgment.unsure) return { relevant: judgment.relevant, status, reason: `Jev classified listing as ${status} (p=${judgment.p.toFixed(2)})` };
       // Unsure: follow the lean rather than spending a second Jev call plus
       // vision — an accessory-leaning judgment excludes the listing outright
@@ -1485,24 +1633,30 @@ export class ScoutService {
       return { relevant: judgment.relevant, status, reason: `Jev leaned ${status} (p=${judgment.p.toFixed(2)})` };
     } catch (error) {
       const message = (error instanceof Error ? error.message : 'Jev could not classify listing relevance').slice(0, 500);
-      this.logJevLive('relevance', inputHash, live, { jevError: message });
+      this.logJevLive('relevance', inputHash, live, startedAt, { jevError: message });
       return { relevant: true, status: 'unknown', reason: 'Jev relevance check failed', error: message };
     }
   }
 
   /**
-   * Live description verification (Phase 2): Jev decides; unsure or Jev
-   * failure escalates to exactly one vision call over the gallery photos.
-   * When vision fails after an unsure Jev answer, Jev's lean decides; when
-   * Jev failed too, the error propagates so the caller keeps the fail-open
-   * alert behavior for provider outages.
+   * Live description verification (Phase 2): Jev decides; an unsure pass or
+   * unknown, or a Jev failure, escalates to exactly one vision call over the
+   * gallery photos. An unsure reject stands without vision: vision can only
+   * release the alert by passing, and it agreed with every reject lean on
+   * the owner's data. When vision fails after an unsure Jev answer, Jev's
+   * lean decides; when Jev failed too, the error propagates so the caller
+   * keeps the fail-open alert behavior for provider outages. `basis` says
+   * what the verdict rests on, for description_verification_cache: 'text'
+   * (Jev alone, reusable by any listing with the input), 'photos' (vision
+   * saw this listing's gallery) or null (a lean after a failed tiebreak,
+   * not kept).
    */
   private async verifyDescriptionLive(
     context: ListingDescriptionVerificationContext,
     inputHash: string,
     galleryImageUrls: string[],
     live: NonNullable<ReturnType<ScoutService['jevLiveConfig']>>,
-  ): Promise<ListingDescriptionVerification> {
+  ): Promise<{ verification: ListingDescriptionVerification; basis: 'text' | 'photos' | null }> {
     const visionInput = {
       marketplace: context.marketplace,
       title: context.title,
@@ -1516,9 +1670,12 @@ export class ScoutService {
     };
     const visionConfig = { apiKey: live.apiKey, model: live.visionModel };
 
+    const startedAt = Date.now();
     let judgment: JevVerificationJudgment | null = null;
     let jevFailed: string | null = null;
-    try {
+    // Without a description (none on the page, or only marketplace
+    // boilerplate) Jev has nothing to read: the photos decide directly.
+    if (context.description) try {
       judgment = await this.jevVerification(context, { apiKey: live.apiKey, model: live.jevModel });
       if (!judgment.unsure) {
         const verification: ListingDescriptionVerification = {
@@ -1528,8 +1685,22 @@ export class ScoutService {
           issues: judgment.issues ?? [],
           evidence: [],
         };
-        this.logJevLive('verification', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: false });
-        return verification;
+        this.logJevLive('verification', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: false });
+        return { verification, basis: 'text' };
+      }
+      if (judgment.decision === 'reject') {
+        this.logJevLive('verification', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true });
+        const confidence = judgment.confidence === null ? 'none' : judgment.confidence.toFixed(2);
+        return {
+          verification: {
+            decision: 'reject',
+            confidence: judgment.confidence ?? 0,
+            summary: `Jev leaned reject (confidence ${confidence}); vision skipped.`,
+            issues: judgment.issues ?? [],
+            evidence: [],
+          },
+          basis: 'text',
+        };
       }
     } catch (error) {
       jevFailed = error instanceof Error ? error.message : String(error);
@@ -1537,16 +1708,16 @@ export class ScoutService {
 
     try {
       const vision = await this.visionVerification(visionInput, visionConfig);
-      const verification = visionToVerification(vision, judgment ? 'Jev was unsure; vision tiebreak.' : 'Jev failed; vision decided directly.');
-      this.logJevLive('verification', inputHash, live,
+      const verification = visionToVerification(vision, judgment ? 'Jev was unsure; vision tiebreak.' : context.description ? 'Jev failed; vision decided directly.' : 'No listing description; vision decided from the photos.');
+      this.logJevLive('verification', inputHash, live, startedAt,
         judgment
           ? { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true }
           : { jevError: jevFailed },
         { visionVerdict: vision.decision, visionConfidence: vision.confidence, visionImagesSeen: vision.imagesSeen });
-      return verification;
+      return { verification, basis: 'photos' };
     } catch (visionError) {
       const message = visionError instanceof Error ? visionError.message : String(visionError);
-      this.logJevLive('verification', inputHash, live,
+      this.logJevLive('verification', inputHash, live, startedAt,
         judgment
           ? { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true }
           : { jevError: jevFailed },
@@ -1556,11 +1727,14 @@ export class ScoutService {
       if (judgment) {
         const confidence = judgment.confidence === null ? 'none' : judgment.confidence.toFixed(2);
         return {
-          decision: judgment.decision,
-          confidence: judgment.confidence ?? 0,
-          summary: `Jev leaned ${judgment.decision} (confidence ${confidence}); vision tiebreak failed.`.slice(0, 240),
-          issues: judgment.issues ?? [],
-          evidence: [],
+          verification: {
+            decision: judgment.decision,
+            confidence: judgment.confidence ?? 0,
+            summary: `Jev leaned ${judgment.decision} (confidence ${confidence}); vision tiebreak failed.`.slice(0, 240),
+            issues: judgment.issues ?? [],
+            evidence: [],
+          },
+          basis: null,
         };
       }
       throw visionError;
@@ -1598,14 +1772,15 @@ export class ScoutService {
    * but with no watch row; a hit skips the Jev/DeepSeek call entirely. Reads are
    * best-effort: a missing table (migration not yet applied) is a miss.
    */
-  private readManualRelevance(inputHash: string, legacyInputHash: string, model: string): 'relevant' | 'irrelevant' | null {
+  private readManualRelevance(inputHash: string, legacyInputHash: string, model: string): { status: 'relevant' | 'irrelevant'; reason: string } | null {
     try {
-      const row = (this.stmt('SELECT relevant, relevance_status, error FROM manual_relevance_cache WHERE input_hash = ? AND model = ?').get(inputHash, model)
-        ?? this.stmt('SELECT relevant, relevance_status, error FROM manual_relevance_cache WHERE input_hash = ? AND model = ?').get(legacyInputHash, model)) as
-        { relevant?: number; relevance_status?: string; error?: string | null } | undefined;
+      const row = (this.stmt('SELECT relevant, relevance_status, reason, error FROM manual_relevance_cache WHERE input_hash = ? AND model = ?').get(inputHash, model)
+        ?? this.stmt('SELECT relevant, relevance_status, reason, error FROM manual_relevance_cache WHERE input_hash = ? AND model = ?').get(legacyInputHash, model)) as
+        { relevant?: number; relevance_status?: string; reason?: string; error?: string | null } | undefined;
       if (!row || row.error) return null;
-      if (row.relevance_status === 'irrelevant' || row.relevant === 0) return 'irrelevant';
-      if (row.relevance_status === 'relevant' || row.relevant === 1) return 'relevant';
+      const reason = row.reason ?? 'Reused cached relevance decision';
+      if (row.relevance_status === 'irrelevant' || row.relevant === 0) return { status: 'irrelevant', reason };
+      if (row.relevance_status === 'relevant' || row.relevant === 1) return { status: 'relevant', reason };
       return null;
     } catch {
       return null;
@@ -1737,6 +1912,23 @@ export class ScoutService {
       let cached: CachedRelevance | undefined;
       if (watchId) {
         cached = this.stmt('SELECT input_hash, model, relevant, reason, error, relevance_status FROM listing_relevance WHERE watch_id = ? AND marketplace = ? AND listing_id = ?').get(watchId, listing.marketplace, listing.listingId) as CachedRelevance | undefined;
+        // A title that names one of the watch's variants and nothing else is
+        // relevant without an AI call. It also replaces an AI exclusion of the
+        // same input: the prompt does not see the variant groups, so it read
+        // "iPhone 12 mini 64GB" as another model than "iPhone 12".
+        const plain = search.variantGroups?.length ? plainVariantMatch({
+          title: listing.title, condition: listing.condition,
+          query: search.query, includedTerms: search.includedTerms, excludedTerms: search.excludedTerms,
+          groups: search.variantGroups,
+        }) : null;
+        if (plain) {
+          const reason = `Title plainly names the "${plain.label}" variant`.slice(0, 240);
+          const sameInput = cached?.input_hash === inputHash && !cached.error;
+          const keptByAi = sameInput && cached?.model === activeModel && cached.relevance_status === 'relevant';
+          const ruleRow = sameInput && cached?.model === PLAIN_VARIANT_RULE_MODEL && cached.relevance_status === 'relevant' && cached.reason === reason;
+          if (!keptByAi && !ruleRow) persistRelevance(listing, inputHash, PLAIN_VARIANT_RULE_MODEL, true, 'relevant', reason);
+          return { listing, status: 'relevant' };
+        }
         const cachedStatus: 'relevant' | 'irrelevant' | 'unknown' = cached?.relevance_status === 'irrelevant' || cached?.relevance_status === 'unknown' || cached?.relevance_status === 'relevant'
           ? cached.relevance_status
           : cached?.error ? 'unknown' : cached?.relevant === 0 ? 'irrelevant' : 'relevant';
@@ -1744,17 +1936,18 @@ export class ScoutService {
           if (cached.input_hash === legacyInputHash) persistRelevance(listing, inputHash, activeModel, cachedStatus === 'relevant', cachedStatus, cached.reason ?? 'Reused cached relevance decision');
           return { listing, status: cachedStatus };
         }
-      } else {
-        const manual = this.readManualRelevance(inputHash, legacyInputHash, activeModel);
-        if (manual) return { listing, status: manual };
       }
-
-      // Cross-listing reuse is keyed by input hash, which omits the per-listing
-      // URL/thumbnail live escalation uses — live mode relies on the
-      // per-listing watch cache above instead.
-      const reusable = !jevLive ? this.stmt(`SELECT relevant, reason, relevance_status FROM listing_relevance
+      // The judgment reads only the input hash's fields (no URL or photo), so
+      // a verdict for the same input and model is reused from any listing:
+      // manual searches first, then any watch's row.
+      const manual = this.readManualRelevance(inputHash, legacyInputHash, activeModel);
+      if (manual) {
+        if (watchId) persistRelevance(listing, inputHash, activeModel, manual.status === 'relevant', manual.status, manual.reason);
+        return { listing, status: manual.status };
+      }
+      const reusable = this.stmt(`SELECT relevant, reason, relevance_status FROM listing_relevance
         WHERE input_hash = ? AND model = ? AND relevance_status IN ('relevant', 'irrelevant') AND error IS NULL
-        ORDER BY checked_at DESC LIMIT 1`).get(inputHash, activeModel) as { relevant?: number; reason?: string; relevance_status?: string } | undefined : undefined;
+        ORDER BY checked_at DESC LIMIT 1`).get(inputHash, activeModel) as { relevant?: number; reason?: string; relevance_status?: string } | undefined;
       if (reusable) {
         const status: 'relevant' | 'irrelevant' = reusable.relevance_status === 'irrelevant' || reusable.relevant === 0 ? 'irrelevant' : 'relevant';
         persistRelevance(listing, inputHash, activeModel, status === 'relevant', status, reusable.reason ?? 'Reused cached relevance decision');
@@ -1773,9 +1966,8 @@ export class ScoutService {
 
       // Per-scan budget: uncached listings beyond the budget stay unknown
       // instead of burning quota on every scan before the cache warms.
-      // Live dedupe is per listing (not per input hash): the escalation path
-      // uses each listing's own URL and thumbnail, which the hash omits.
-      const liveKey = `${inputHash}|${listing.url}|${listing.imageUrl ?? ''}`;
+      // Listings with the same input in one pass share one call.
+      const liveKey = inputHash;
       if (aiCalls >= AI_RELEVANCE_BUDGET_PER_SCAN && !pendingClassifications.has(inputHash) && !pendingLive.has(liveKey)) {
         budgetExhausted += 1;
         persistNotJudged(listing, inputHash, cached, 'AI relevance budget exhausted for this scan');
@@ -1893,16 +2085,19 @@ export class ScoutService {
           description = null;
         }
       }
+      const startedAt = Date.now();
       try {
         const results = await this.jevChecks({ marketplace: listing.marketplace, title: listing.title, condition: listing.condition, description, checks }, { apiKey: live.apiKey, model: live.jevModel });
         const summary = summarizeCheckResults(results);
         const issues = results.map(checkIssue).filter((issue): issue is string => issue !== null);
+        this.logJevLive('checks', inputHash, live, startedAt, { jevAnswer: { summary, results, fromDescription: Boolean(description) }, jevUnsure: summary === 'unconfirmed' });
         if (description) this.writeFuzzyCache(inputHash, live.jevModel, 'checks', JSON.stringify({ summary, issues, results }), null, summary !== 'rejected');
         if (summary === 'rejected') return 'rejected';
         status.set(listing, { state: summary, note: issues.join(' · ') + (description ? '' : `${issues.length ? ' · ' : ''}Judged from the title only`) });
         return summary;
       } catch (error) {
         failed += 1;
+        this.logJevLive('checks', inputHash, live, startedAt, { jevError: error instanceof Error ? error.message : String(error) });
         status.set(listing, { state: 'unchecked', note: `Jev check failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200) });
         return 'unchecked';
       }
@@ -1927,18 +2122,21 @@ export class ScoutService {
    * verdict is cached in `jev_fuzzy_cache` by input hash + model so repeat
    * scans reuse it instead of re-spending on the same near-miss title.
    */
-  private readFuzzyCache(inputHash: string, model: string, task: 'term-match' | 'condition' | 'variant' | 'checks'): { rescued: boolean; decision: string } | null {
+  private readFuzzyCache(inputHash: string, model: string, task: 'term-match' | 'condition' | 'variant' | 'checks' | 'negotiability'): { rescued: boolean; decision: string; checkedAt: string } | null {
     try {
-      const row = this.stmt('SELECT rescued, decision FROM jev_fuzzy_cache WHERE input_hash = ? AND model = ? AND task = ?').get(inputHash, model, task) as { rescued?: number; decision?: string } | undefined;
+      const row = this.stmt('SELECT rescued, decision, checked_at FROM jev_fuzzy_cache WHERE input_hash = ? AND model = ? AND task = ?').get(inputHash, model, task) as { rescued?: number; decision?: string; checked_at?: string } | undefined;
       if (!row || row.rescued === undefined || row.rescued === null) return null;
-      return { rescued: Number(row.rescued) === 1, decision: String(row.decision ?? '') };
+      // A failed call is remembered briefly so a provider outage does not
+      // re-send the same near-miss on every scan; after the window it retries.
+      if (row.decision === FUZZY_ERROR_DECISION && !(Date.now() - Date.parse(row.checked_at ?? '') < FUZZY_ERROR_RETRY_MS)) return null;
+      return { rescued: Number(row.rescued) === 1, decision: String(row.decision ?? ''), checkedAt: String(row.checked_at ?? '') };
     } catch {
       // Missing table (migration not yet applied) means cache miss.
       return null;
     }
   }
 
-  private writeFuzzyCache(inputHash: string, model: string, task: 'term-match' | 'condition' | 'variant' | 'checks', decision: string, confidence: number | null, rescued: boolean) {
+  private writeFuzzyCache(inputHash: string, model: string, task: 'term-match' | 'condition' | 'variant' | 'checks' | 'negotiability', decision: string, confidence: number | null, rescued: boolean) {
     try {
       this.stmt(`INSERT INTO jev_fuzzy_cache (input_hash, model, task, decision, confidence, rescued, checked_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1968,7 +2166,11 @@ export class ScoutService {
     if (!live) return { rescued, rescuedByTerm, rescuedByCondition };
     const FUZZY_RESCUE_BUDGET = 10;
     let budget = FUZZY_RESCUE_BUDGET;
-    const gatedTerm = gate ? candidates.termCandidates.filter(gate) : candidates.termCandidates;
+    // A near-miss with none of the query's numbers ("GTX 1660 Super" for
+    // "rtx 2060") is never the searched model, so it is dropped before the
+    // gate and the budget and Jev is spent on candidates that can pass.
+    const viableTerm = candidates.termCandidates.filter((listing) => !lacksQueryModelNumber(listing.title, search.query, search.includedTerms, search.excludedTerms));
+    const gatedTerm = gate ? viableTerm.filter(gate) : viableTerm;
     const gatedCondition = gate ? candidates.conditionCandidates.filter(gate) : candidates.conditionCandidates;
     const termSlice = gatedTerm.slice(0, FUZZY_RESCUE_BUDGET);
     budget -= termSlice.length;
@@ -1979,9 +2181,17 @@ export class ScoutService {
     // Verdicts still round-trip through `jev_fuzzy_cache`, so repeating a scan
     // reuses them instead of re-spending.
     type RescueTask = { listing: NormalizedListing; run: () => Promise<boolean> };
+    // Candidates with the same title and condition (the rest of the input is
+    // this pass's search) share one call instead of racing the cache.
+    const inFlight = new Map<string, Promise<boolean>>();
+    const once = (key: string, run: () => Promise<boolean>) => {
+      const pending = inFlight.get(key) ?? run();
+      inFlight.set(key, pending);
+      return pending;
+    };
     const termTasks: RescueTask[] = termSlice.map((listing) => ({
       listing,
-      run: async () => {
+      run: () => once(`term-match\u0000${listing.title}\u0000${listing.condition ?? ''}`, async () => {
         const inputHash = listingTermMatchInputHash({
           title: listing.title, listingCondition: listing.condition,
           query: search.query,
@@ -1989,42 +2199,46 @@ export class ScoutService {
         });
         const cached = this.readFuzzyCache(inputHash, live.jevModel, 'term-match');
         if (cached) return cached.rescued;
+        const startedAt = Date.now();
         try {
           const judgment = await this.jevTermMatch({
             query: search.query, includedTerms: search.includedTerms, excludedTerms: search.excludedTerms,
             title: listing.title, condition: listing.condition,
           }, { apiKey: live.apiKey, model: live.jevModel });
-          this.logJevLive('term-match', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
+          this.logJevLive('term-match', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
           const rescuedListing = judgment.decision === 'pass' && !judgment.unsure;
           this.writeFuzzyCache(inputHash, live.jevModel, 'term-match', judgment.decision, judgment.confidence, rescuedListing);
           return rescuedListing;
         } catch (error) {
-          this.logJevLive('term-match', inputHash, live, { jevError: error instanceof Error ? error.message : String(error) });
+          this.logJevLive('term-match', inputHash, live, startedAt, { jevError: error instanceof Error ? error.message : String(error) });
+          this.writeFuzzyCache(inputHash, live.jevModel, 'term-match', FUZZY_ERROR_DECISION, null, false);
           return false;
         }
-      },
+      }),
     }));
     const conditionTasks: RescueTask[] = conditionSlice.map((listing) => ({
       listing,
-      run: async () => {
+      run: () => once(`condition\u0000${listing.title}\u0000${listing.condition ?? ''}`, async () => {
         const inputHash = listingConditionMatchInputHash({
           title: listing.title, listingCondition: listing.condition, requestedCondition: search.condition ?? 'Any',
         });
         const cached = this.readFuzzyCache(inputHash, live.jevModel, 'condition');
         if (cached) return cached.rescued;
+        const startedAt = Date.now();
         try {
           const judgment = await this.jevConditionMatch({
             requestedCondition: search.condition ?? 'Any', listingCondition: listing.condition, title: listing.title,
           }, { apiKey: live.apiKey, model: live.jevModel });
-          this.logJevLive('condition', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
+          this.logJevLive('condition', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
           const rescuedListing = judgment.decision === 'match' && !judgment.unsure;
           this.writeFuzzyCache(inputHash, live.jevModel, 'condition', judgment.decision, judgment.confidence, rescuedListing);
           return rescuedListing;
         } catch (error) {
-          this.logJevLive('condition', inputHash, live, { jevError: error instanceof Error ? error.message : String(error) });
+          this.logJevLive('condition', inputHash, live, startedAt, { jevError: error instanceof Error ? error.message : String(error) });
+          this.writeFuzzyCache(inputHash, live.jevModel, 'condition', FUZZY_ERROR_DECISION, null, false);
           return false;
         }
-      },
+      }),
     }));
     const tasks = [...termTasks, ...conditionTasks];
     const outcomes = new Array<boolean>(tasks.length).fill(false);
@@ -2102,16 +2316,25 @@ export class ScoutService {
       ) as { price_negotiable?: number | null } | undefined;
       if (!stored) return false;
       if (stored.price_negotiable !== null && stored.price_negotiable !== undefined) return false;
-      const judgment = await this.jevNegotiability({
-        marketplace: candidate.listing.marketplace, title: candidate.listing.title,
-        condition: candidate.listing.condition, description,
-      }, { apiKey: live.apiKey, model: live.jevModel });
       const inputHash = listingNegotiabilityInputHash({
         marketplace: candidate.listing.marketplace, title: candidate.listing.title,
         condition: candidate.listing.condition, description,
       });
-      this.logJevLive('negotiability', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
-      if (judgment.unsure) return false;
+      // Most descriptions say nothing about the price, so Jev is unsure on
+      // them (10 of 11 calls on the 2026-11 export). An unsure answer is
+      // remembered for the same text instead of re-asked on every re-check.
+      const unsure = this.readFuzzyCache(inputHash, live.jevModel, 'negotiability');
+      if (unsure && Date.now() - Date.parse(unsure.checkedAt) < NEGOTIABILITY_UNSURE_TTL_MS) return false;
+      const startedAt = Date.now();
+      const judgment = await this.jevNegotiability({
+        marketplace: candidate.listing.marketplace, title: candidate.listing.title,
+        condition: candidate.listing.condition, description,
+      }, { apiKey: live.apiKey, model: live.jevModel });
+      this.logJevLive('negotiability', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
+      if (judgment.unsure) {
+        this.writeFuzzyCache(inputHash, live.jevModel, 'negotiability', judgment.decision, judgment.confidence, false);
+        return false;
+      }
       if (judgment.decision === 'fixed') {
         this.stmt('UPDATE listings SET price_negotiable = 0 WHERE marketplace = ? AND listing_id = ? AND price_negotiable IS NULL').run(
           candidate.listing.marketplace, candidate.listing.listingId,
@@ -2235,6 +2458,15 @@ export class ScoutService {
     this.stmt('UPDATE listing_detail_snapshots SET verification_status = ?, verification_input_hash = ? WHERE id = ? AND (verification_status IS NOT ? OR verification_input_hash IS NOT ?)').run(status, inputHash, snapshotId, status, inputHash);
   }
 
+  /** Keeps a fresh AI verdict by input hash; scope '' (text only) or 'Marketplace:listingId' (vision saw its photos). */
+  private saveVerdictByHash(inputHash: string, model: string, scope: string, verification: ListingDescriptionVerification) {
+    this.stmt(`INSERT INTO description_verification_cache (input_hash, model, scope, status, verification_json, checked_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(input_hash, model, scope) DO UPDATE SET status = excluded.status,
+        verification_json = excluded.verification_json, checked_at = excluded.checked_at`)
+      .run(inputHash, model, scope, verification.decision, JSON.stringify(verification), nowIso());
+  }
+
   private async verifyHighPriorityDealOnce(candidate: DealNotificationCandidate, notifyContext?: ScanNotifyContext): Promise<boolean> {
     return (await this.runDescriptionVerification(candidate, notifyContext)).allowed;
   }
@@ -2254,7 +2486,7 @@ export class ScoutService {
         this.updateListingDetailSnapshot(snapshot?.id ?? null, 'not-configured', null);
         this.saveDescriptionVerification({ marketplace, listingId, status: 'not-configured' });
       });
-      return { allowed: true, reused: false };
+      return { allowed: true, reused: false, unverified: null };
     }
 
     let description: string | null;
@@ -2288,14 +2520,16 @@ export class ScoutService {
         this.saveDescriptionVerification({ marketplace, listingId, status: 'unknown', model: activeModel, error: message });
       });
       this.emit('ai-description-verification', { key: `${marketplace}:${listingId}`, status: 'unknown' });
-      return { allowed: false, reused: false };
+      // Stored with its error and no input hash, so it is no finished verdict:
+      // the next scan that sees the listing fetches the page again.
+      return { allowed: false, reused: false, unverified: descriptionUnverifiedReason({ status: 'unknown', error: message }) };
     }
 
     const context = descriptionVerificationContext(candidate, description);
     const inputHash = listingDescriptionVerificationInputHash(context);
     // Everything up to the fresh AI call is synchronous, so the snapshot and
     // any cached decision are written in one transaction.
-    type CachedOutcome = { done: true; allowed: boolean; reused: boolean; emit: ListingDescriptionVerificationStatus | null } | { done: false; snapshotId: number | null };
+    type CachedOutcome = { done: true; allowed: boolean; reused: boolean; unverified: string | null; emit: ListingDescriptionVerificationStatus | null } | { done: false; snapshotId: number | null };
     const outcome = this.transaction((): CachedOutcome => {
       const snapshot = this.captureListingDetailSnapshot(candidate, description);
       const row = this.stmt(`SELECT ai_description_verification_json, ai_description_verification_input_hash,
@@ -2306,7 +2540,20 @@ export class ScoutService {
       if (cached && row?.ai_description_verification_input_hash === inputHash && row.ai_description_verification_model === activeModel) {
         this.updateListingDetailSnapshot(snapshot?.id ?? null, cached.decision, inputHash);
         this.saveDescriptionVerification({ marketplace, listingId, status: cached.decision, verification: cached, inputHash, model: activeModel });
-        return { done: true, allowed: cached.decision === 'pass', reused: true, emit: null };
+        return { done: true, allowed: cached.decision === 'pass', reused: true, unverified: descriptionUnverifiedReason({ status: cached.decision, verification: cached }), emit: null };
+      }
+      // The listing's slot lost its verdict (a fetch error or a missing
+      // description overwrote it, or the text flapped A -> B -> A): a fresh
+      // verdict for this exact input is reused instead of a new AI call.
+      const known = this.stmt(`SELECT verification_json FROM description_verification_cache
+        WHERE input_hash = ? AND model = ? AND scope IN ('', ?) AND checked_at >= ?
+        ORDER BY checked_at DESC LIMIT 1`).get(inputHash, activeModel, `${marketplace}:${listingId}`,
+        new Date(Date.now() - DESCRIPTION_VERDICT_REUSE_MS).toISOString()) as { verification_json?: string } | undefined;
+      const knownVerdict = parseStoredListingDescriptionVerification(known?.verification_json);
+      if (knownVerdict) {
+        this.updateListingDetailSnapshot(snapshot?.id ?? null, knownVerdict.decision, inputHash);
+        this.saveDescriptionVerification({ marketplace, listingId, status: knownVerdict.decision, verification: knownVerdict, inputHash, model: activeModel });
+        return { done: true, allowed: knownVerdict.decision === 'pass', reused: true, unverified: descriptionUnverifiedReason({ status: knownVerdict.decision, verification: knownVerdict }), emit: knownVerdict.decision };
       }
       if (row?.ai_description_verification_error && row.ai_description_verification_input_hash === inputHash
         && row.ai_description_verification_model === activeModel && row.ai_description_verification_at
@@ -2314,10 +2561,13 @@ export class ScoutService {
         const status: ListingDescriptionVerificationStatus = row.ai_description_verification_status === 'fallback' ? 'fallback' : 'unknown';
         this.updateListingDetailSnapshot(snapshot?.id ?? null, status, inputHash);
         this.saveDescriptionVerification({ marketplace, listingId, status, inputHash, model: activeModel, error: row.ai_description_verification_error });
-        return { done: true, allowed: status === 'fallback', reused: true, emit: null };
+        return { done: true, allowed: status === 'fallback', reused: true, unverified: descriptionUnverifiedReason({ status, error: String(row.ai_description_verification_error) }), emit: null };
       }
 
-      if (!description) {
+      // Live mode still checks the photos of a listing without a description
+      // (verifyDescriptionLive skips Jev for it); only without photos to look
+      // at does it stay unknown, which alerts marked unverified.
+      if (!description && !(jevLive && galleryImageUrls.length)) {
         const unknown: ListingDescriptionVerification = {
           decision: 'unknown',
           confidence: 0,
@@ -2327,12 +2577,13 @@ export class ScoutService {
         };
         this.updateListingDetailSnapshot(snapshot?.id ?? null, unknown.decision, inputHash);
         this.saveDescriptionVerification({ marketplace, listingId, status: unknown.decision, verification: unknown, inputHash, model: activeModel });
-        return { done: true, allowed: false, reused: false, emit: unknown.decision };
+        return { done: true, allowed: false, reused: false, unverified: 'no description on the listing page', emit: unknown.decision };
       }
 
       // Cross-listing reuse is keyed by input hash, which omits the gallery
-      // photos live escalation uses — live mode relies on the per-listing cache
-      // above instead.
+      // photos live escalation uses, and a listing's slot does not record
+      // whether vision decided — live mode relies on description_verification_cache
+      // above instead, whose scope keeps photo verdicts with their listing.
       const reusable = !jevLive ? this.stmt(`SELECT ai_description_verification_json
         FROM listings
         WHERE ai_description_verification_input_hash = ?
@@ -2343,7 +2594,7 @@ export class ScoutService {
       if (shared) {
         this.updateListingDetailSnapshot(snapshot?.id ?? null, shared.decision, inputHash);
         this.saveDescriptionVerification({ marketplace, listingId, status: shared.decision, verification: shared, inputHash, model: activeModel });
-        return { done: true, allowed: shared.decision === 'pass', reused: true, emit: null };
+        return { done: true, allowed: shared.decision === 'pass', reused: true, unverified: descriptionUnverifiedReason({ status: shared.decision, verification: shared }), emit: null };
       }
       // A fresh AI call follows: the snapshot shows pending while it runs.
       if (snapshot?.id) this.stmt("UPDATE listing_detail_snapshots SET verification_status = 'pending' WHERE id = ? AND verification_status IS NOT 'pending'").run(snapshot.id);
@@ -2351,7 +2602,7 @@ export class ScoutService {
     });
     if (outcome.done) {
       if (outcome.emit) this.emit('ai-description-verification', { key: `${marketplace}:${listingId}`, status: outcome.emit });
-      return { allowed: outcome.allowed, reused: outcome.reused };
+      return { allowed: outcome.allowed, reused: outcome.reused, unverified: outcome.unverified };
     }
     const snapshot = outcome.snapshotId === null ? null : { id: outcome.snapshotId };
 
@@ -2367,14 +2618,15 @@ export class ScoutService {
 
     try {
       this.saveDescriptionVerification({ marketplace, listingId, status: 'pending', model: activeModel });
-      const verification = jevLive
+      const { verification, basis } = jevLive
         ? await this.verifyDescriptionLive(context, inputHash, galleryImageUrls, jevLive)
-        : await this.verifyListingDescription(context, { apiKey, model: config.model });
+        : { verification: await this.verifyListingDescription(context, { apiKey, model: config.model }), basis: 'text' as const };
       if (jevShadow) this.shadowJevVerification(context, inputHash, verification.decision, galleryImageUrls, jevShadow);
       this.updateListingDetailSnapshot(snapshot?.id ?? null, verification.decision, inputHash);
       this.saveDescriptionVerification({ marketplace, listingId, status: verification.decision, verification, inputHash, model: activeModel });
+      if (basis) this.saveVerdictByHash(inputHash, activeModel, basis === 'photos' ? `${marketplace}:${listingId}` : '', verification);
       this.emit('ai-description-verification', { key: `${marketplace}:${listingId}`, status: verification.decision });
-      return { allowed: verification.decision === 'pass', reused: false };
+      return { allowed: verification.decision === 'pass', reused: false, unverified: descriptionUnverifiedReason({ status: verification.decision, verification }) };
     } catch (error) {
       const message = (error instanceof Error ? error.message : 'OpenRouter could not verify the listing description').slice(0, 500);
       // Only genuine provider outages keep the historical fail-open alert. A
@@ -2386,7 +2638,7 @@ export class ScoutService {
       this.updateListingDetailSnapshot(snapshot?.id ?? null, status, inputHash);
       this.saveDescriptionVerification({ marketplace, listingId, status, inputHash, model: activeModel, error: message });
       this.emit('ai-description-verification', { key: `${marketplace}:${listingId}`, status });
-      return { allowed: status === 'fallback', reused: false };
+      return { allowed: status === 'fallback', reused: false, unverified: descriptionUnverifiedReason({ status, error: message }) };
     }
   }
 
@@ -2487,13 +2739,18 @@ export class ScoutService {
           // notifyDeal ignores hidden listings, so verifying one would only
           // fetch its page and spend an AI call for nothing.
           if (this.isListingHidden(candidate.listing)) continue;
+          let descriptionUnverified: string | null = null;
           if (candidate.requiresDescriptionVerification) {
             // notifyDeal re-plans after the awaits, since state can change.
             const plan = this.planDealNotification(candidate.watchId, candidate.listing, candidate.discountPercent, context, false, isTargetHit(candidate.targetPrice));
             if (!plan.channels.length && !plan.digestDue && this.hasFreshDescriptionVerification(candidate, context)) continue;
-            if (!await this.verifyHighPriorityDeal(candidate, context)) continue;
+            // Only a reject holds the alert; a check without a verdict alerts
+            // marked unverified (the owner's call: speed beats a missed deal).
+            const run = await this.sharedDescriptionVerification(candidate, context);
+            if (!run.allowed && run.unverified === null) continue;
+            descriptionUnverified = run.unverified;
           }
-          await this.notifyDeal(candidate.watchId, candidate.listing, candidate.typical, candidate.discountPercent, candidate.confidence, context, candidate.variantLabel ?? null, { targetPrice: candidate.targetPrice ?? null, estimatedNet: candidate.estimatedNet ?? null });
+          await this.notifyDeal(candidate.watchId, candidate.listing, candidate.typical, candidate.discountPercent, candidate.confidence, context, candidate.variantLabel ?? null, { targetPrice: candidate.targetPrice ?? null, estimatedNet: candidate.estimatedNet ?? null, descriptionUnverified, resaleBasis: candidate.resaleBasis ?? null });
         }
       }
     };
@@ -2893,7 +3150,7 @@ export class ScoutService {
     };
   }
 
-  private listingFromRow(row: Record<string, any>, baselineReady: boolean, variantGroups: VariantGroup[] = [], feePresets: FeePresets = this.feePresets()): Listing {
+  private listingFromRow(row: Record<string, any>, baselineReady: boolean, variantGroups: VariantGroup[] = [], resale: ResaleContext = this.resaleContext()): Listing {
     const typicalSource = row.typical_source === 'reference-band' || row.typical_source === 'own-history' ? row.typical_source : null;
     const associationTypical = row.watch_typical_pln ?? row.typical_pln;
     // An own-history typical is only written once the listing's own variant is
@@ -2916,6 +3173,7 @@ export class ScoutService {
       ? row.watch_id ? `${row.watch_id}:${marketplaceListingKey}` : undefined
       : `${row.watch_id}:${row.watch_listing_id}`;
     const flags = listingRowFlags(row);
+    const estimate = resale.estimate(String(row.marketplace), row.watch_id ?? null, row.variant_key ?? null, price, typical);
     return {
       id: marketplaceListingKey,
       marketplaceListingKey,
@@ -2948,7 +3206,8 @@ export class ScoutService {
       refreshedAt: row.refreshed_at ?? null,
       promoted: row.promoted === null || row.promoted === undefined ? null : Boolean(row.promoted),
       sellerType: row.seller_type === 'private' || row.seller_type === 'business' ? row.seller_type : null,
-      estimatedNet: isFlipChannel(row.marketplace) ? estimatedNetAtTypical(price, typical, feePresets[row.marketplace]) : null,
+      estimatedNet: estimate?.net ?? null,
+      resaleBasis: estimate?.basis ?? null,
       targetHit: listingHitsTarget({ target_price_pln: row.watch_target_price_pln }, price),
       listingId: String(row.listing_id),
       decision: parseListingDecision(row.listing_decision),
@@ -3195,6 +3454,79 @@ export class ScoutService {
         // next scan asks again (gated and cached).
         if (association.variant_source === 'manual' && association.variant_key && ids.has(association.variant_key)) continue;
         update.run(groups.length ? assignVariant(association.title, groups) : null, groups.length ? 'rule' : null, association.association_id);
+      }
+    });
+  }
+
+  /**
+   * Re-tag saved listings once after assignVariant's rules change
+   * (VARIANT_RULES_VERSION), the way the next scan would: a manual pick is
+   * kept, a rule match to a named group wins, a Jev pick stays where the
+   * rules find no group, and everything else is Other. Every grouped watch
+   * is then re-scored, since its buckets changed. Returns how many listings
+   * moved to another variant.
+   */
+  retagVariantRules(): number {
+    if (Number(this.getSetting(VARIANT_RULES_SETTING) ?? 1) >= VARIANT_RULES_VERSION) return 0;
+    let moved = 0;
+    const watchRows = this.stmt('SELECT id, variant_groups_json FROM watches').all() as Array<{ id: string; variant_groups_json: string | null }>;
+    for (const watch of watchRows) {
+      const groups = parseVariantGroups(watch.variant_groups_json);
+      if (!groups.length) continue;
+      const ids = new Set(groups.map((group) => group.id));
+      const associations = this.stmt('SELECT wl.id, wl.variant_key, wl.variant_source, l.title FROM watch_listings wl JOIN listings l ON l.id = wl.listing_id WHERE wl.watch_id = ?').all(watch.id) as Array<{ id: number; variant_key: string | null; variant_source: string | null; title: string }>;
+      this.transaction(() => {
+        const update = this.stmt('UPDATE watch_listings SET variant_key = ?, variant_source = ? WHERE id = ?');
+        for (const association of associations) {
+          const kept = association.variant_key !== null && ids.has(association.variant_key);
+          if (association.variant_source === 'manual' && kept) continue;
+          const rule = assignVariant(String(association.title ?? ''), groups);
+          const next = rule !== OTHER_VARIANT_KEY ? { key: rule, source: 'rule' }
+            : association.variant_source === 'jev' && kept ? { key: association.variant_key!, source: 'jev' }
+              : { key: OTHER_VARIANT_KEY, source: 'rule' };
+          if (next.key === association.variant_key && next.source === association.variant_source) continue;
+          update.run(next.key, next.source, association.id);
+          if (next.key !== association.variant_key) moved += 1;
+        }
+      });
+      this.rescoreWatchListings(watch.id);
+    }
+    this.setSetting(VARIANT_RULES_SETTING, String(VARIANT_RULES_VERSION));
+    return moved;
+  }
+
+  /**
+   * Re-score a watch's saved listings against its current baselines, as
+   * setListingVariant does for one listing. After the variant groups or the
+   * price bounds change, stored labels would otherwise keep describing the
+   * old buckets (an i5 priced against whole PCs from before the bounds) until
+   * each listing is seen again. A listing outside the bounds loses its score,
+   * since a scan would no longer keep it. Nothing alerts.
+   */
+  rescoreWatchListings(watchId: string) {
+    const row = this.stmt('SELECT * FROM watches WHERE id = ?').get(watchId) as WatchRow | undefined;
+    if (!row) return;
+    const baselines = this.watchBaselines(row);
+    const referenceMedian = row.reference_market_watch_id ? this.referenceBandMedian(String(row.reference_market_watch_id)) : null;
+    const minPrice = row.min_price_pln === null || row.min_price_pln === undefined ? null : Number(row.min_price_pln);
+    const maxPrice = row.max_price_pln === null || row.max_price_pln === undefined ? null : Number(row.max_price_pln);
+    const associations = this.stmt('SELECT wl.id, wl.variant_key, l.price_pln FROM watch_listings wl JOIN listings l ON l.id = wl.listing_id WHERE wl.watch_id = ?').all(watchId) as Array<{ id: number; variant_key: string | null; price_pln: number }>;
+    this.transaction(() => {
+      const scored = this.stmt(`UPDATE watch_listings SET typical_pln = ?, deal_strength = ?, deal_label = ?, typical_source = ?, ${STORED_SCORE_SET} WHERE id = ?`);
+      const unscored = this.stmt(`UPDATE watch_listings SET typical_pln = NULL, deal_strength = NULL, deal_label = NULL, typical_source = NULL, ${STORED_SCORE_SET} WHERE id = ?`);
+      for (const association of associations) {
+        const price = Number(association.price_pln);
+        if (!(price > 0) || (minPrice !== null && price < minPrice) || (maxPrice !== null && price > maxPrice)) {
+          unscored.run(null, null, null, null, association.id);
+          continue;
+        }
+        const { score, useReference, dealStrength } = this.variantDealScore(row, price, baselines, association.variant_key ?? OTHER_VARIANT_KEY, referenceMedian);
+        if (score.typical !== null && (score.isReady || useReference)) {
+          const strength = dealStrength ?? 1;
+          scored.run(score.typical, strength, dealLabelFromStrength(strength), score.isReady ? 'own-history' : 'reference-band', ...storedScore(score, true), association.id);
+        } else {
+          unscored.run(...storedScore(score, false), association.id);
+        }
       }
     });
   }
@@ -3545,14 +3877,15 @@ export class ScoutService {
         task.outcome = { variantId: cached.rescued && ids.has(cached.decision) ? cached.decision : null, cached: true };
         return;
       }
+      const startedAt = Date.now();
       try {
         const judgment = await this.jevVariant(task.context, { apiKey: live.apiKey, model: live.jevModel });
-        this.logJevLive('variant', inputHash, live, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
+        this.logJevLive('variant', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: judgment.unsure });
         const variantId = judgment.decision === 'variant' && !judgment.unsure ? judgment.variantId : null;
         this.writeFuzzyCache(inputHash, live.jevModel, 'variant', judgment.variantId ?? judgment.decision, judgment.confidence, variantId !== null);
         task.outcome = { variantId, cached: false };
       } catch (error) {
-        this.logJevLive('variant', inputHash, live, { jevError: error instanceof Error ? error.message : String(error) });
+        this.logJevLive('variant', inputHash, live, startedAt, { jevError: error instanceof Error ? error.message : String(error) });
         task.outcome = null;
       }
     });
@@ -3618,25 +3951,25 @@ export class ScoutService {
     // Daily reduction in SQL: the last observation per listing per day
     // (ISO-8601 UTC timestamps sort correctly under date()). SQLite takes
     // bare columns from the MAX(observed_at) row, so price and typical are
-    // the ones observed last — matching the previous JS-side dedupe. COUNT is
-    // not a min/max aggregate, so it leaves that choice intact; adding
-    // MIN(observed_at) here would not.
-    const dailyRows = this.stmt(`SELECT date(o.observed_at) AS day, o.listing_id, l.marketplace, o.price_pln, COALESCE(o.baseline_pln, CASE WHEN o.scan_id IS NULL THEN l.typical_pln END) AS typical_pln, MAX(o.observed_at) AS observed_at, COUNT(*) AS n
+    // the ones observed last — matching the previous JS-side dedupe. Adding
+    // MIN(observed_at) here would break that choice.
+    const dailyRows = this.stmt(`SELECT date(o.observed_at) AS day, o.listing_id, l.marketplace, o.price_pln, COALESCE(o.baseline_pln, CASE WHEN o.scan_id IS NULL THEN l.typical_pln END) AS typical_pln, MAX(o.observed_at) AS observed_at
       FROM watch_listings wl
       JOIN listings l ON l.id = wl.listing_id
       CROSS JOIN observations o INDEXED BY observations_watch_listing ON o.watch_id = wl.watch_id AND o.listing_id = wl.listing_id AND o.observed_at >= ?2
       WHERE wl.watch_id = ?1 AND ${filters}
       GROUP BY day, o.listing_id`).all(...filterParams) as Array<Record<string, any>>;
-    // Raw-row totals come from the per-group counts; the window's first and
-    // last observation are ordered LIMIT-1 probes with the same filters.
+    // The window's first and last observation are ordered LIMIT-1 probes
+    // with the same filters.
     const probe = (direction: 'ASC' | 'DESC') => (this.stmt(`SELECT o.observed_at AS at FROM observations o
       JOIN listings l ON l.id = o.listing_id
       JOIN watch_listings wl ON wl.watch_id = o.watch_id AND wl.listing_id = o.listing_id
       WHERE o.watch_id = ?1 AND o.observed_at >= ?2 AND ${filters}
       ORDER BY o.observed_at ${direction} LIMIT 1`).get(...filterParams) as { at?: string } | undefined)?.at ?? null;
-    let totalObservations = 0;
-    for (const item of dailyRows) totalObservations += Number(item.n);
-    const bounds = { total: totalObservations, first_at: dailyRows.length ? probe('ASC') : null, last_at: dailyRows.length ? probe('DESC') : null };
+    // One observation per listing per day, the unit the chart is built
+    // from. Stored rows are no measure: a day at one price keeps two rows
+    // since the per-scan dedup, and older histories had one per scan.
+    const bounds = { total: dailyRows.length, first_at: dailyRows.length ? probe('ASC') : null, last_at: dailyRows.length ? probe('DESC') : null };
     const observations = dailyRows.map((item): WatchAnalyticsObservation => ({
       listingId: Number(item.listing_id),
       marketplace: item.marketplace as Marketplace,
@@ -4199,7 +4532,7 @@ export class ScoutService {
       else triage.none += count;
     }
 
-    const relevanceRow = this.stmt("SELECT SUM(CASE WHEN relevance_status IN ('relevant', 'irrelevant') THEN 1 ELSE 0 END) AS judged, SUM(CASE WHEN relevance_status = 'relevant' THEN 1 ELSE 0 END) AS passed FROM listing_relevance WHERE checked_at >= ?").get(cutoff) as { judged?: number; passed?: number };
+    const relevanceRow = this.stmt("SELECT SUM(CASE WHEN relevance_status IN ('relevant', 'irrelevant') THEN 1 ELSE 0 END) AS judged, SUM(CASE WHEN relevance_status = 'relevant' THEN 1 ELSE 0 END) AS passed FROM listing_relevance WHERE checked_at >= ? AND model != ?").get(cutoff, PLAIN_VARIANT_RULE_MODEL) as { judged?: number; passed?: number };
     const shadowRow = this.stmt('SELECT SUM(CASE WHEN agreement IS NOT NULL THEN 1 ELSE 0 END) AS judged, SUM(CASE WHEN agreement = 1 THEN 1 ELSE 0 END) AS agreed FROM jev_shadow_log WHERE created_at >= ?').get(cutoff) as { judged?: number; agreed?: number };
     const relevanceJudged = Number(relevanceRow.judged ?? 0);
     const shadowJudged = Number(shadowRow.judged ?? 0);
@@ -4350,8 +4683,8 @@ export class ScoutService {
       LEFT JOIN listing_actions a ON a.marketplace = l.marketplace AND a.listing_id = l.listing_id
       WHERE ${where}
       ORDER BY ${orderBy} LIMIT ? OFFSET ?`).all(...params, ...orderParams, pageSize, (page - 1) * pageSize) as Array<Record<string, any>>;
-    const feePresets = this.feePresets();
-    const listings = this.withDuplicates(rows.map((row) => this.listingFromRow(row, watches.get(row.watch_id)?.readiness === 100, watches.get(row.watch_id)?.variantGroups ?? [], feePresets)));
+    const resale = this.resaleContext();
+    const listings = this.withDuplicates(rows.map((row) => this.listingFromRow(row, watches.get(row.watch_id)?.readiness === 100, watches.get(row.watch_id)?.variantGroups ?? [], resale)));
     return { listings, pagination: { page, pageSize, total, hasNext: page * pageSize < total } };
   }
 
@@ -4604,6 +4937,66 @@ export class ScoutService {
   }
 
   /**
+   * Remove the observation rows the per-scan dedup in storeListing would
+   * never have written: within one watch's history of one listing, a run of
+   * rows at one price on one UTC day keeps its first and its last row.
+   * Histories stored before that dedup hold a row per scan (94% of the rows
+   * of a real database). Every read keeps its inputs: daily analytics read
+   * each day's latest row, readiness and first-observed gates the earliest,
+   * the scan baseline the latest. Nothing references observations by id.
+   *
+   * Walks observation ids in order, 500 at a time, judging each row by its
+   * neighbours in observations_watch_listing, in slices that hold the write
+   * lock for about `sliceMs` so scans and requests keep running. Id order
+   * keeps the deletes on neighbouring pages (one listing's rows, written once
+   * per scan, are spread over the whole table). Removing a row inside a run
+   * never changes whether another row is inside one, so the order does not
+   * matter. Between slices it pauses at least `pauseMs`, and long enough to
+   * delete at most `rowsPerSecond`: faster, the WAL outgrows the checkpointer
+   * worker and commits stall on the inline safety-net checkpoint (1-2 s each
+   * on a real 235 MB copy at ~37,000 rows a second; at 4,000 a second the
+   * worst slice was ~250 ms and the median 31 ms). The position is saved
+   * with each slice, so an interrupted pass resumes where it stopped; a
+   * finished pass is recorded and never runs again. Returns the rows removed
+   * by this call.
+   */
+  async compactObservations(options: { sliceMs?: number; pauseMs?: number; rowsPerSecond?: number; shouldStop?: () => boolean } = {}): Promise<number> {
+    if (this.getSetting(OBSERVATION_COMPACTION_DONE_KEY)) return 0;
+    const sliceMs = options.sliceMs ?? 25;
+    const pauseMs = options.pauseMs ?? 50;
+    const rowsPerSecond = options.rowsPerSecond ?? 4_000;
+    const span = 500;
+    let afterId = Number(this.getSetting(OBSERVATION_COMPACTION_CURSOR_KEY) ?? 0) || 0;
+    let removed = 0;
+    for (;;) {
+      if (options.shouldStop?.()) return removed;
+      const slice = this.transaction(() => {
+        const started = performance.now();
+        const lastId = Number((this.stmt('SELECT MAX(id) AS id FROM observations').get() as { id: number | null }).id ?? 0);
+        let cursor = afterId;
+        let deleted = 0;
+        // At least one span per slice, so a slow statement cannot stall the pass.
+        do {
+          if (cursor >= lastId) break;
+          const upTo = Math.min(cursor + span, lastId);
+          deleted += Number(this.stmt(REDUNDANT_OBSERVATIONS_DELETE).run(cursor, upTo).changes);
+          cursor = upTo;
+        } while (performance.now() - started < sliceMs);
+        const finished = cursor >= lastId;
+        if (finished) {
+          this.setSetting(OBSERVATION_COMPACTION_DONE_KEY, nowIso());
+          this.stmt('DELETE FROM settings WHERE key = ?').run(OBSERVATION_COMPACTION_CURSOR_KEY);
+        } else this.setSetting(OBSERVATION_COMPACTION_CURSOR_KEY, String(cursor));
+        return { cursor, deleted, finished };
+      });
+      afterId = slice.cursor;
+      removed += slice.deleted;
+      if (slice.finished) return removed;
+      await new Promise((resolve) => setTimeout(resolve, Math.max(pauseMs, (slice.deleted / rowsPerSecond) * 1000)));
+    }
+  }
+
+  /**
    * scout_listing_detail: the stored detail plus a negotiation block (days
    * listed, price drops, negotiable flag, seller, relists). `live` makes one
    * detail request to check the listing is still up at its price;
@@ -4839,6 +5232,7 @@ export class ScoutService {
       key: `${marketplace}:${listingId}`,
       watch: watch ? { id: String(watch.id), name: String(watch.name) } : null,
       status: (stored?.status ?? null) as ListingDescriptionVerificationStatus | null,
+      unverifiedReason: descriptionUnverifiedReason({ status: stored?.status, verification, error: stored?.error }),
       verification: verification ? {
         decision: verification.decision,
         confidence: verification.confidence,
@@ -5417,7 +5811,7 @@ export class ScoutService {
       // The scan's own deterministic filters. Shipping is left out: a search
       // result's delivery is often still unknown, and it does not change
       // which product a listing is.
-      filters: { minPrice: row.min_price_pln, maxPrice: row.max_price_pln, condition: row.condition, sellerType: sellerTypeFromRow(row.seller_type), ignorePromoted: Boolean(row.ignore_promoted), shippingOnly: false },
+      filters: { minPrice: row.min_price_pln, maxPrice: row.max_price_pln, condition: row.condition, sellerType: sellerTypeFromRow(row.seller_type), ignorePromoted: Boolean(row.ignore_promoted), excludeDamaged: watchExcludesDamaged(row), shippingOnly: false },
       scoredAgainst,
     };
   }
@@ -5907,6 +6301,10 @@ export class ScoutService {
         }));
         for (const item of batch) if (item && images.length < SNAPSHOT_MAX_IMAGES) images.push(item);
       }
+      for (const image of images) {
+        const smaller = await shrinkSnapshotImage(image.data, image.mime);
+        if (smaller) Object.assign(image, smaller);
+      }
       if (!description && !images.length) {
         this.markSnapshotFailure(Number(listing.id), source === 'manual' ? 0 : 1);
         return { ok: false, message: 'detail page exposed no usable description or images' };
@@ -6018,6 +6416,39 @@ export class ScoutService {
       capturedAt: String(snapshot.captured_at),
       images: images.map((image) => ({ id: Number(image.id), position: Number(image.position), byteSize: Number(image.byte_size) })),
     };
+  }
+
+  /**
+   * Re-encode the oversized photos stored before capture shrank them (see
+   * snapshotImages.ts), one at a time with `pauseMs` between them; the
+   * encoding runs off the event loop. The position is saved after each photo,
+   * so an interrupted pass resumes; a finished pass is recorded and never
+   * runs again. Freed pages are reused by later writes.
+   */
+  async shrinkStoredSnapshotImages(options: { pauseMs?: number; shouldStop?: () => boolean } = {}): Promise<{ images: number; bytesBefore: number; bytesAfter: number }> {
+    const totals = { images: 0, bytesBefore: 0, bytesAfter: 0 };
+    if (this.getSetting(SNAPSHOT_IMAGE_SHRINK_DONE_KEY)) return totals;
+    let afterId = Number(this.getSetting(SNAPSHOT_IMAGE_SHRINK_CURSOR_KEY) ?? 0) || 0;
+    for (;;) {
+      if (options.shouldStop?.()) return totals;
+      const next = this.stmt('SELECT id, mime_type, byte_size FROM market_listing_snapshot_images WHERE id > ? AND byte_size > ? ORDER BY id LIMIT 1').get(afterId, SNAPSHOT_IMAGE_SHRINK_BYTES) as { id: number; mime_type: string; byte_size: number } | undefined;
+      if (!next) {
+        this.setSetting(SNAPSHOT_IMAGE_SHRINK_DONE_KEY, nowIso());
+        this.stmt('DELETE FROM settings WHERE key = ?').run(SNAPSHOT_IMAGE_SHRINK_CURSOR_KEY);
+        return totals;
+      }
+      afterId = Number(next.id);
+      const stored = this.stmt('SELECT data FROM market_listing_snapshot_images WHERE id = ?').get(afterId) as { data?: Uint8Array } | undefined;
+      const smaller = stored?.data ? await shrinkSnapshotImage(stored.data, String(next.mime_type)) : null;
+      // Unless the photo was deleted or replaced while it was being encoded.
+      if (smaller && Number(this.stmt('UPDATE market_listing_snapshot_images SET mime_type = ?, byte_size = ?, data = ? WHERE id = ? AND byte_size = ?').run(smaller.mime, smaller.data.byteLength, smaller.data, afterId, next.byte_size).changes)) {
+        totals.images += 1;
+        totals.bytesBefore += Number(next.byte_size);
+        totals.bytesAfter += smaller.data.byteLength;
+      }
+      this.setSetting(SNAPSHOT_IMAGE_SHRINK_CURSOR_KEY, String(afterId));
+      await new Promise((resolve) => setTimeout(resolve, options.pauseMs ?? 200));
+    }
   }
 
   marketSnapshotImage(imageId: number): { mime: string; data: Buffer } | null {
@@ -6441,6 +6872,10 @@ export class ScoutService {
     // Repartition the watch's saved listings immediately when the model groups
     // change; otherwise the new keys would only converge one scan at a time.
     if (groupsChanged) this.retagWatchVariants(id);
+    // New buckets or bounds change every stored score, so re-score now
+    // instead of one listing per scan.
+    const samePln = (next: number | null | undefined, stored: number | null) => next === undefined || (next ?? null) === (stored === null ? null : Number(stored));
+    if (groupsChanged || !samePln(body.minPrice, current.min_price_pln) || !samePln(body.maxPrice, current.max_price_pln)) this.rescoreWatchListings(id);
     this.emit('watch', { id, archived: body.archived });
     return { ok: true };
   }
@@ -6610,7 +7045,7 @@ export class ScoutService {
             }
           }
           this.log('info', 'watch', `${row.name} · ${source}: ${matchingExact.length ? `exact-urls (${matchingExact.length})` : 'query-search'}${variantFetches.length ? ` + typo-variants (${variantFetches.join(', ')})` : ''} → ${paths.join(' → ') || 'no fetch'} · fetched=${fetched.length}`);
-          const deterministicFilters = { minPrice: row.min_price_pln, maxPrice: row.max_price_pln, condition: row.condition, sellerType: sellerTypeFromRow(row.seller_type), ignorePromoted: Boolean(row.ignore_promoted), shippingOnly: false };
+          const deterministicFilters = { minPrice: row.min_price_pln, maxPrice: row.max_price_pln, condition: row.condition, sellerType: sellerTypeFromRow(row.seller_type), ignorePromoted: Boolean(row.ignore_promoted), excludeDamaged: watchExcludesDamaged(row), shippingOnly: false };
           const filterScan = (rows: NormalizedListing[], filters: ListingFilters) => foundByTypo.size
             ? filterTypoRows(rows, (listing) => foundByTypo.get(listingKey(listing)), row.query, row.included_terms ?? '', row.excluded_terms ?? '', filters)
             : filterListings(rows, row.query, row.included_terms, row.excluded_terms, filters);
@@ -6668,6 +7103,7 @@ export class ScoutService {
             query: row.query,
             includedTerms: row.included_terms ?? '',
             excludedTerms: row.excluded_terms ?? '',
+            variantGroups: baselines.groups,
           }, row.id, row.ai_relevance === undefined ? true : Boolean(row.ai_relevance), strongEnough);
           const candidates = this.transaction(() => {
             const pendingCandidates: DealNotificationCandidate[] = [];
@@ -7162,6 +7598,14 @@ export class ScoutService {
     this.stmt('DELETE FROM market_price_observations WHERE observed_at < ?').run(cutoff);
     this.stmt('DELETE FROM listing_relevance WHERE checked_at < ?').run(cutoff);
     this.stmt('DELETE FROM manual_relevance_cache WHERE checked_at < ?').run(cutoff);
+    // Shadow judgments are calibration history read over the analytics
+    // window and as a listing's verification trace, like the relevance rows.
+    this.stmt('DELETE FROM jev_shadow_log WHERE created_at < ?').run(cutoff);
+    // A fuzzy-rescue verdict is reused while its listing keeps showing up in
+    // scans; listings rarely stay up past 45 days (the longest seen: 86).
+    this.stmt('DELETE FROM jev_fuzzy_cache WHERE checked_at < ?').run(new Date(Date.now() - JEV_FUZZY_CACHE_DAYS * 24 * 60 * 60_000).toISOString());
+    this.appLog.prune();
+    this.stmt('DELETE FROM description_verification_cache WHERE checked_at < ?').run(new Date(Date.now() - DESCRIPTION_VERDICT_REUSE_MS).toISOString());
     this.stmt('DELETE FROM connector_runs WHERE started_at < ?').run(cutoff);
     this.connectorRunCountCache = null;
     this.stmt('DELETE FROM scans WHERE started_at < ?').run(cutoff);
@@ -7180,6 +7624,7 @@ export class ScoutService {
       const relevance = this.stmt('DELETE FROM listing_relevance').run() as { changes?: number };
       const shadow = this.stmt('DELETE FROM jev_shadow_log').run() as { changes?: number };
       const snapshots = this.stmt('DELETE FROM listing_detail_snapshots').run() as { changes?: number };
+      this.stmt('DELETE FROM description_verification_cache').run();
       const verification = this.stmt(`UPDATE listings SET
         ai_description_verification_json = NULL,
         ai_description_verification_input_hash = NULL,
@@ -7406,22 +7851,26 @@ export class ScoutService {
     // A target-price hit alerts even while the watch is learning; the
     // minimum saving applies to deal alerts only.
     const targetPrice = listingHitsTarget(row, listing.price) ? watchPlnFromRow(row.target_price_pln) : null;
-    const candidate = (typical: number | null, discountPercent: number | null, confidence: number, dealStrength: number | null): DealNotificationCandidate => ({
-      watchId: String(row.id),
-      listing,
-      typical,
-      discountPercent,
-      confidence,
-      requiresDescriptionVerification: (dealStrength ?? 0) >= 4,
-      query: String(row.query ?? ''),
-      includedTerms: String(row.included_terms ?? ''),
-      excludedTerms: String(row.excluded_terms ?? ''),
-      verificationChecks: parseVerificationChecks(row.verification_checks_json),
-      variantKey,
-      variantLabel,
-      targetPrice,
-      estimatedNet: estimatedNetAtTypical(listing.price, typical, this.feePresets()[listing.marketplace]),
-    });
+    const candidate = (typical: number | null, discountPercent: number | null, confidence: number, dealStrength: number | null): DealNotificationCandidate => {
+      const estimate = this.resaleContext().estimate(listing.marketplace, String(row.id), variantKey, listing.price, typical);
+      return {
+        watchId: String(row.id),
+        listing,
+        typical,
+        discountPercent,
+        confidence,
+        requiresDescriptionVerification: (dealStrength ?? 0) >= 4,
+        query: String(row.query ?? ''),
+        includedTerms: String(row.included_terms ?? ''),
+        excludedTerms: String(row.excluded_terms ?? ''),
+        verificationChecks: parseVerificationChecks(row.verification_checks_json),
+        variantKey,
+        variantLabel,
+        targetPrice,
+        estimatedNet: estimate?.net ?? null,
+        resaleBasis: estimate?.basis ?? null,
+      };
+    };
     if (score.isReady && score.typical !== null) {
       const discountPercent = score.discountPercent ?? 0;
       const dealStrength = scoredStrength ?? 1;
@@ -7476,7 +7925,7 @@ export class ScoutService {
         color: 0x1d61e8,
         fields: shown.map((row) => ({
           name: `${row.discount_percent.toFixed(1)}% below typical · ${row.marketplace} · ${row.watch_name}`.slice(0, 256),
-          value: `[${escapeDiscordMarkdown(row.title.replace(/[\r\n]+/g, ' ').slice(0, 180))}](${row.url})\n${Number(row.price_pln).toLocaleString('pl-PL')} zł · typical ${Number(row.typical_pln).toLocaleString('pl-PL')} zł · ${row.confidence}% confidence`.slice(0, 1024),
+          value: `[${escapeDiscordMarkdown(row.title.replace(/[\r\n]+/g, ' ').slice(0, 180))}](${row.url})\n${Number(row.price_pln).toLocaleString('pl-PL')} zł · typical ${Number(row.typical_pln).toLocaleString('pl-PL')} zł · ${row.confidence}% confidence${digestUnverified(row) ? '\n⚠️ Description not verified' : ''}`.slice(0, 1024),
         })),
         footer: { text: 'Scout · daily digest · asking prices' },
         timestamp: nowIso(),
@@ -7491,7 +7940,7 @@ export class ScoutService {
       topic: config.topic,
       title: `Scout daily digest · ${date} · ${rows.length} ${rows.length === 1 ? 'deal' : 'deals'}`,
       message: [
-        ...shown.map((row) => `${row.discount_percent.toFixed(1)}% · ${row.title} · ${Number(row.price_pln).toLocaleString('pl-PL')} zł\n${row.url}`),
+        ...shown.map((row) => `${row.discount_percent.toFixed(1)}% · ${row.title} · ${Number(row.price_pln).toLocaleString('pl-PL')} zł${digestUnverified(row) ? ' · ⚠️ not verified' : ''}\n${row.url}`),
         ...(hidden ? [`+ ${hidden} more deal${hidden === 1 ? '' : 's'} in Scout`] : []),
       ].join('\n\n'),
       priority: 3,
@@ -7510,7 +7959,7 @@ export class ScoutService {
         if (!encrypted) throw new Error('Discord webhook is not configured');
         const response = await fetch(validateDiscordWebhook(decryptSecret(encrypted)), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(deliveryPayload), signal: AbortSignal.timeout(12_000) });
         discardResponse(response, 'discord-webhook');
-        if (!response.ok) throw new Error(`Discord returned ${response.status}`);
+        assertDeliveryResponse('Discord', response.status);
       } else {
         const config = this.ntfyConfig();
         if (!config) throw new Error('ntfy is not configured');
@@ -7527,10 +7976,9 @@ export class ScoutService {
       return 'delivered' as const;
     } catch (error) {
       const message = (error instanceof Error ? error.message : `${input.channel} digest delivery failed`).slice(0, 500);
-      const nextAttempt = input.attemptCount < 5 ? new Date(Date.now() + exponentialBackoff(input.attemptCount - 1, 30_000, 6 * 60 * 60_000)).toISOString() : null;
-      this.stmt("UPDATE notification_deliveries SET status = 'failed', message = ?, next_attempt_at = ?, updated_at = ? WHERE listing_key = ? AND channel = ?").run(message, nextAttempt, nowIso(), input.deliveryKey, input.channel);
+      this.recordDeliveryFailure(input.channel, input.deliveryKey, input.attemptCount, error, message);
       this.stmt("UPDATE notifications SET status = 'failed' WHERE listing_key = ?").run(input.eventKey);
-      this.recordRun(input.channel, 'error', message, started, nowIso());
+      this.recordRun(input.channel, 'error', this.deliveryRunMessage(input.channel, error, message), started, nowIso());
       return 'failed' as const;
     }
   }
@@ -7549,10 +7997,14 @@ export class ScoutService {
     if (!channels.length) return;
     this.digestRunning = true;
     try {
-      const candidates = this.stmt(`SELECT c.*, w.name AS watch_name
+      // Unverified deals are queued (they alert, marked); one whose check
+      // later rejected it drops out like a hidden one.
+      const candidates = this.stmt(`SELECT c.*, w.name AS watch_name, l.ai_description_verification_status AS verification_status
         FROM daily_digest_candidates c JOIN watches w ON w.id = c.watch_id
+        LEFT JOIN listings l ON l.marketplace = c.marketplace AND l.listing_id = c.listing_id
         WHERE c.digest_date IS NULL
           AND NOT EXISTS (SELECT 1 FROM listing_actions a WHERE a.marketplace = c.marketplace AND a.listing_id = c.listing_id AND a.hidden = 1)
+          AND COALESCE(l.ai_description_verification_status, '') <> 'reject'
         ORDER BY c.discount_percent DESC, c.observed_at ASC, c.id ASC`).all() as DigestCandidateRow[];
       const planned: Array<{ channel: DigestChannel; eventKey: string; payload: Record<string, any> }> = [];
       this.transaction(() => {
@@ -7609,6 +8061,8 @@ export class ScoutService {
       variantLabel?: string | null;
       targetPrice?: number | null;
       estimatedNet?: number | null;
+      descriptionUnverified?: string | null;
+      resaleBasis?: ResaleBasis | null;
     } | undefined;
   }
 
@@ -7620,7 +8074,7 @@ export class ScoutService {
       if (existing) {
         const attempts = Number(existing.attempt_count ?? 0);
         const updatedAt = String(existing.updated_at ?? existing.created_at ?? '');
-        if (existing.status === 'delivered' || attempts >= maxAttempts) return null;
+        if (existing.status === 'delivered' || existing.status === 'rejected' || attempts >= maxAttempts) return null;
         if (existing.status === 'failed' && existing.next_attempt_at && Date.parse(existing.next_attempt_at) > Date.now()) return null;
         if (existing.status === 'pending' && updatedAt && Date.parse(updatedAt) > Date.parse(staleBefore)) return null;
         const nextAttempt = attempts + 1;
@@ -7635,6 +8089,29 @@ export class ScoutService {
   private latestDeliveryForAlert(watchId: string, listing: NormalizedListing, channel: 'Discord' | 'ntfy') {
     const prefix = `${watchId}|${listing.marketplace}|${listing.listingId}|alert:`;
     return this.stmt("SELECT listing_key, status, attempt_count, next_attempt_at, updated_at, created_at FROM notification_deliveries WHERE channel = ? AND listing_key LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 1").get(channel, `${ScoutService.escapeLike(prefix)}%|channel:${channel}`) as Record<string, any> | undefined;
+  }
+
+  /** The highest alert:N event any channel has recorded for this watch listing (0 when none). */
+  private latestAlertEventSequence(watchId: string, listing: NormalizedListing) {
+    // alert:N keys share the prefix; ';' sorts right after ':', so the range
+    // is exactly the keys under it and uses the unique index.
+    const prefix = `${watchId}|${listing.marketplace}|${listing.listingId}|alert:`;
+    const rows = this.stmt('SELECT listing_key FROM notifications WHERE listing_key >= ? AND listing_key < ?').all(prefix, `${prefix.slice(0, -1)};`) as Array<{ listing_key: string }>;
+    let latest = 0;
+    for (const row of rows) {
+      const sequence = Number(/^\d+$/.test(row.listing_key.slice(prefix.length)) ? row.listing_key.slice(prefix.length) : 0);
+      if (sequence > latest) latest = sequence;
+    }
+    return latest;
+  }
+
+  /** Price and priority of a rejected delivery's alert, read from its event payload. */
+  private rejectedAlert(deliveryKey: string) {
+    const eventKey = deliveryKey.includes('|channel:') ? deliveryKey.slice(0, deliveryKey.indexOf('|channel:')) : deliveryKey;
+    const row = this.stmt('SELECT payload_json FROM notifications WHERE listing_key = ?').get(eventKey) as { payload_json?: string } | undefined;
+    const meta = this.notificationMeta(parseJson<Record<string, any>>(row?.payload_json, {}));
+    if (!meta) return undefined;
+    return { last_alerted_price_pln: Number(meta.listing?.price), last_priority: meta.priority };
   }
 
   private alertState(watchId: string, listing: NormalizedListing, channel: 'Discord' | 'ntfy') {
@@ -7665,16 +8142,18 @@ export class ScoutService {
     variantLabel?: string | null;
     targetPrice?: number | null;
     estimatedNet?: number | null;
+    descriptionUnverified?: string | null;
+    resaleBasis?: ResaleBasis | null;
     legacy?: boolean;
   }) {
-    const alert = { listing: input.listing, typical: input.typical, discountPercent: input.discountPercent, confidence: input.confidence, variantLabel: input.variantLabel, targetPrice: input.targetPrice ?? null, estimatedNet: input.estimatedNet ?? null };
+    const alert = { listing: input.listing, typical: input.typical, discountPercent: input.discountPercent, confidence: input.confidence, variantLabel: input.variantLabel, targetPrice: input.targetPrice ?? null, estimatedNet: input.estimatedNet ?? null, descriptionUnverified: input.descriptionUnverified ?? null, resaleBasis: input.resaleBasis ?? null };
     const started = nowIso();
     try {
       if (input.channel === 'Discord') {
         if (!input.encryptedDiscord) throw new Error('Discord webhook is not configured');
         const response = await fetch(validateDiscordWebhook(decryptSecret(input.encryptedDiscord)), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(buildDiscordEmbed(alert)), signal: AbortSignal.timeout(12_000) });
         discardResponse(response, 'discord-webhook');
-        if (!response.ok) throw new Error(`Discord returned ${response.status}`);
+        assertDeliveryResponse('Discord', response.status);
       } else {
         if (!input.ntfy) throw new Error('ntfy is not configured');
         await publishNtfy(input.ntfy, buildNtfyPayload(alert, input.ntfy.topic, input.priority, { openInApp: input.ntfy.openInApp, watchId: input.watchId }));
@@ -7697,12 +8176,30 @@ export class ScoutService {
       return 'delivered' as const;
     } catch (error) {
       const message = (error instanceof Error ? error.message : `${input.channel} delivery failed`).slice(0, 500);
-      const nextAttempt = input.attemptCount < 5 ? new Date(Date.now() + exponentialBackoff(input.attemptCount - 1, 30_000, 6 * 60 * 60_000)).toISOString() : null;
-      this.stmt("UPDATE notification_deliveries SET status = 'failed', message = ?, next_attempt_at = ?, updated_at = ? WHERE listing_key = ? AND channel = ?").run(message, nextAttempt, nowIso(), input.deliveryKey, input.channel);
+      this.recordDeliveryFailure(input.channel, input.deliveryKey, input.attemptCount, error, message);
       this.stmt("UPDATE notifications SET status = 'failed' WHERE listing_key = ? AND status <> 'delivered'").run(input.eventKey);
-      this.recordRun(input.channel, 'error', message, started, nowIso());
+      this.recordRun(input.channel, 'error', this.deliveryRunMessage(input.channel, error, message), started, nowIso());
       return 'failed' as const;
     }
+  }
+
+  /**
+   * A failed attempt is retried with backoff up to 5 attempts in all, except
+   * a permanent refusal (DeliveryRejectedError): it is marked 'rejected' and
+   * never claimed again, and planDealNotification sends the listing again only
+   * once it improves on the rejected alert.
+   */
+  private recordDeliveryFailure(channel: 'Discord' | 'ntfy', deliveryKey: string, attemptCount: number, error: unknown, message: string) {
+    const rejected = error instanceof DeliveryRejectedError;
+    const nextAttempt = !rejected && attemptCount < 5 ? new Date(Date.now() + exponentialBackoff(attemptCount - 1, 30_000, 6 * 60 * 60_000)).toISOString() : null;
+    this.stmt('UPDATE notification_deliveries SET status = ?, message = ?, next_attempt_at = ?, updated_at = ? WHERE listing_key = ? AND channel = ?').run(rejected ? 'rejected' : 'failed', message, nextAttempt, nowIso(), deliveryKey, channel);
+  }
+
+  /** The channel's connector-run message: a permanent refusal says it is not retried and what to check. */
+  private deliveryRunMessage(channel: 'Discord' | 'ntfy', error: unknown, message: string) {
+    if (!(error instanceof DeliveryRejectedError)) return message;
+    const check = channel === 'Discord' ? 'the webhook URL' : 'the ntfy topic and token';
+    return `${message}: rejected, not retried. Check ${check} in Settings if every alert fails.`.slice(0, 500);
   }
 
   /**
@@ -7746,13 +8243,21 @@ export class ScoutService {
         const state = this.alertState(watchId, listing, channel);
         const latest = this.latestDeliveryForAlert(watchId, listing, channel);
         const latestSequence = latest?.listing_key ? Number(latest.listing_key.match(/\|alert:(\d+)\|channel:/)?.[1] ?? 0) : 0;
-        const latestDue = latest && latest.status !== 'delivered' && Number(latest.attempt_count ?? 0) < 5
+        const latestOpen = latest && latest.status !== 'delivered' && latest.status !== 'rejected' && Number(latest.attempt_count ?? 0) < 5;
+        const latestDue = latestOpen
           && !(latest.status === 'failed' && latest.next_attempt_at && Date.parse(latest.next_attempt_at) > Date.now())
           && !(latest.status === 'pending' && latest.updated_at && Date.parse(latest.updated_at) > Date.now() - 15 * 60_000);
         if (latestDue) sequence = latestSequence || Number(state?.alert_sequence ?? 1);
-        else if (latest && latest.status !== 'delivered' && Number(latest.attempt_count ?? 0) < 5) continue;
+        else if (latestOpen) continue;
+        // A refused alert is not sent again until the listing improves on it
+        // as a re-alert must (shouldAlert), so a bad payload or dead webhook
+        // cannot restart the sequence on every scan.
+        else if (latest?.status === 'rejected' && !this.shouldAlert(this.rejectedAlert(String(latest.listing_key)), listing.price, priority)) continue;
         else if (!this.shouldAlert(state, listing.price, priority)) continue;
-        else sequence = Math.max(Number(state?.alert_sequence ?? 0), latestSequence) + 1;
+        // Numbered past every channel's events: a channel that starts alerting
+        // later must not reuse (INSERT OR IGNORE) another channel's older
+        // alert:N row, whose price and time are not its own.
+        else sequence = Math.max(Number(state?.alert_sequence ?? 0), latestSequence, this.latestAlertEventSequence(watchId, listing)) + 1;
         eventKey = this.notificationEventKey(watchId, listing, sequence);
         deliveryKey = this.notificationDeliveryKey(eventKey, channel);
       }
@@ -7769,7 +8274,7 @@ export class ScoutService {
     maybeConfidence?: number,
     context?: ScanNotifyContext,
     variantLabel?: string | null,
-    extras: { targetPrice?: number | null; estimatedNet?: number | null } = {},
+    extras: { targetPrice?: number | null; estimatedNet?: number | null; descriptionUnverified?: string | null; resaleBasis?: ResaleBasis | null } = {},
   ) {
     const legacy = typeof watchIdOrListing !== 'string';
     const watchId = legacy ? '__legacy__' : watchIdOrListing;
@@ -7779,6 +8284,8 @@ export class ScoutService {
     const confidence = (legacy ? discountOrConfidence : maybeConfidence) as number;
     const targetPrice = extras.targetPrice ?? null;
     const estimatedNet = extras.estimatedNet ?? null;
+    const descriptionUnverified = extras.descriptionUnverified ?? null;
+    const resaleBasis = estimatedNet === null ? null : extras.resaleBasis ?? null;
     const plan = this.planDealNotification(watchId, listing, discountPercent, context, legacy, isTargetHit(targetPrice));
     if (plan.hidden) return;
     const { priority, encryptedDiscord, ntfy } = plan;
@@ -7787,7 +8294,7 @@ export class ScoutService {
 
     const planned: Array<{ channel: 'Discord' | 'ntfy'; eventKey: string; deliveryKey: string; sequence?: number; claim: { id: number; attemptCount: number }; legacy: boolean }> = [];
     for (const { channel, sequence, eventKey, deliveryKey } of plan.channels) {
-      const payload = { ...buildDiscordEmbed({ listing, typical, discountPercent, confidence, variantLabel, targetPrice, estimatedNet }), _scout: { watchId, listing, typical, discountPercent, confidence, priority, sequence, variantLabel, targetPrice, estimatedNet } };
+      const payload = { ...buildDiscordEmbed({ listing, typical, discountPercent, confidence, variantLabel, targetPrice, estimatedNet, descriptionUnverified, resaleBasis }), _scout: { watchId, listing, typical, discountPercent, confidence, priority, sequence, variantLabel, targetPrice, estimatedNet, resaleBasis, ...(descriptionUnverified ? { descriptionUnverified } : {}) } };
       this.stmt('INSERT OR IGNORE INTO notifications (listing_key, payload_json, status, created_at) VALUES (?, ?, ?, ?)').run(eventKey, JSON.stringify(payload), 'pending', nowIso());
       const claim = this.claimNotificationDelivery(deliveryKey, channel);
       if (claim) planned.push({ channel, eventKey, deliveryKey, sequence: legacy ? undefined : sequence, claim, legacy });
@@ -7810,6 +8317,8 @@ export class ScoutService {
       variantLabel,
       targetPrice,
       estimatedNet,
+      descriptionUnverified,
+      resaleBasis,
       legacy: item.legacy,
     })));
   }
@@ -7860,6 +8369,8 @@ export class ScoutService {
         variantLabel: meta.variantLabel,
         targetPrice: meta.targetPrice ?? null,
         estimatedNet: meta.estimatedNet ?? null,
+        descriptionUnverified: meta.descriptionUnverified ?? null,
+        resaleBasis: meta.resaleBasis ?? null,
         legacy: meta.watchId === '__legacy__',
       });
     }
@@ -7886,18 +8397,23 @@ export class ScoutService {
   }
 
   /**
-   * Backoff deadline for a failed run, or null when it is the first failure
-   * in a row: one blocked page or timeout on one watch must not pause the
-   * connector for every watch and search. From the second consecutive failed
-   * outcome it is 5 min, doubling with each further one up to 6 h; skipped
-   * rows neither break nor extend the streak.
+   * Backoff deadline for a failed run, or null when its tick is the first
+   * failed one in a row: one blocked page or timeout on one watch must not
+   * pause the connector for every watch and search, and neither must several
+   * watches failing in the same scheduler tick (connectorFailedTicks). From
+   * the second consecutive failed tick it is 5 min, doubling with each
+   * further one up to 6 h; skipped rows neither break nor extend the streak.
    */
   private connectorBackoffAfterFailure(source: string, runId: number): string | null {
-    const recent = this.stmt("SELECT status FROM connector_runs WHERE source = ? AND id != ? AND status IN ('ok', 'error') ORDER BY started_at DESC, id DESC LIMIT 8").all(source, runId) as Array<{ status: string }>;
-    const streak = recent.findIndex((run) => run.status !== 'error');
-    const failuresBefore = streak === -1 ? recent.length : streak;
-    if (failuresBefore + 1 < CONNECTOR_BACKOFF_AFTER_FAILURES) return null;
-    return new Date(Date.now() + exponentialBackoff(failuresBefore + 1 - CONNECTOR_BACKOFF_AFTER_FAILURES)).toISOString();
+    // The failing run is still 'running' here; it counts as an error that ends now.
+    const rows = this.stmt(`SELECT id, status, started_at, finished_at FROM connector_runs
+      WHERE source = ? AND (status IN ('ok', 'error') OR id = ?) ORDER BY started_at DESC, id DESC LIMIT 48`).all(source, runId) as Array<{ id: number; status: string; started_at: string; finished_at: string | null }>;
+    const finished = nowIso();
+    const failedTicks = connectorFailedTicks(rows.map((row) => Number(row.id) === runId
+      ? { status: 'error', startedAt: row.started_at, finishedAt: finished }
+      : { status: row.status, startedAt: row.started_at, finishedAt: row.finished_at }));
+    if (failedTicks < CONNECTOR_BACKOFF_AFTER_FAILURES) return null;
+    return new Date(Date.now() + exponentialBackoff(failedTicks - CONNECTOR_BACKOFF_AFTER_FAILURES)).toISOString();
   }
 
   /**
@@ -7969,6 +8485,18 @@ export function sellerTypeFromRow(value: unknown): SellerType | null {
 }
 
 /**
+ * Whether a watch drops listings whose marketplace condition label says
+ * damaged or for parts (OLX Uszkodzone, Allegro Lokalnie Uszkodzony). Once a
+ * watch has excluded terms of its own they decide, since they read the
+ * condition label too; a watch with none gets this as its default, unless it
+ * asks for damaged items (condition Damaged).
+ */
+export function watchExcludesDamaged(row: { excluded_terms?: unknown; condition?: unknown }): boolean {
+  if (parseIncludedExcluded('', '', String(row.excluded_terms ?? '')).excluded.length) return false;
+  return normalizeFilterText(String(row.condition ?? '')) !== 'damaged';
+}
+
+/**
  * A stored row's quick flags: the stored ones while their rule version is
  * current (else recomputed from title and condition, as the background
  * backfill will store them), plus accessory against the watch query.
@@ -8033,8 +8561,8 @@ export type ListingFilters = {
    */
   relaxTerms?: boolean;
   /**
-   * Manual search only: drop listings whose condition says damaged or for
-   * parts, so a search for used items does not return broken ones.
+   * Drop listings whose condition says damaged or for parts: a manual search
+   * for used items, and watches without excluded terms (watchExcludesDamaged).
    */
   excludeDamaged?: boolean;
 };
@@ -8065,7 +8593,11 @@ function evaluateDeterministic(
   relaxed = false,
 ) {
   const titleGlued = title.replace(/ /g, '');
-  const excludedHit = excluded.some((term) => termMatches(title, titleGlued, term));
+  // Excluded terms also read the marketplace's condition label, so excluding
+  // "uszkodzone" drops an OLX "Uszkodzone" or Allegro "Uszkodzony" listing
+  // whatever its title says.
+  const conditionExcluded = condition !== '' && excluded.some((term) => excludedTermMatches(condition, condition.replace(/ /g, ''), term));
+  const excludedHit = conditionExcluded || excluded.some((term) => excludedTermMatches(title, titleGlued, term));
   const matchedTerms = included.filter((term) => termMatches(title, titleGlued, term)).length;
   let termOk = matchedTerms === included.length && !excludedHit;
   // Relaxed pass (manual search fallback only): keep offers that match a
@@ -8078,7 +8610,7 @@ function evaluateDeterministic(
   const sellerOk = (!options.sellerType || !listing.sellerType || listing.sellerType === options.sellerType)
     && (!options.ignorePromoted || listing.promoted !== true);
   const damagedOk = !options.excludeDamaged || !isDamagedLabel(condition);
-  return { termOk, conditionOk, priceOk, shippingOk, sellerOk, damagedOk };
+  return { termOk, conditionOk, priceOk, shippingOk, sellerOk, damagedOk, conditionExcluded };
 }
 
 export function filterListings(listings: NormalizedListing[], query: string, includedRaw: string, excludedRaw: string, filters: ListingFilters | boolean = {}) {
@@ -8168,8 +8700,9 @@ export function findFuzzyRescueCandidates(
     const title = normalizeFilterText(listing.title);
     const condition = normalizeFilterText(listing.condition ?? '');
     const evaluated = evaluateDeterministic(listing, title, condition, included, excluded, requestedCondition, options);
-    // A damaged listing on a used search is a hard drop, so no Jev call is spent on it.
-    if (!evaluated.priceOk || !evaluated.shippingOk || !evaluated.sellerOk || !evaluated.damagedOk) continue;
+    // A damaged listing on a used search, or one whose condition label is an
+    // excluded term, is a hard drop, so no Jev call is spent on it.
+    if (!evaluated.priceOk || !evaluated.shippingOk || !evaluated.sellerOk || !evaluated.damagedOk || evaluated.conditionExcluded) continue;
     if (!evaluated.termOk && evaluated.conditionOk && hasTermFilter) termCandidates.push(listing);
     else if (!evaluated.conditionOk && evaluated.termOk && hasConditionFilter) conditionCandidates.push(listing);
   }

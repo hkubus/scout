@@ -172,7 +172,7 @@ export function registerScoutMcpTools(server: McpServer, service: ScoutService) 
   });
 
   server.registerTool('scout_deals', {
-    description: 'Strong+ deals right now, best first: listings a watch scan saw in the last 12 h at deal strength Strong (3) or better (minTier raises it), leaving out ones you hid or passed, AI-irrelevant ones, and ones the AI description check rejected (unless includeRejected). Ordered by tier, then untriaged before Buy/Maybe, then percent below typical, then newest, like Deals → Top deals. Each row has typical, discountPercent, tier and estimatedNet (resale at typical after the marketplace fee, less the price). A row whose item is also listed on another marketplace (a copy seen in the last 3 days) adds duplicateCount and duplicateCheapest, the copy with the lowest asking price; its note says when Vinted\'s buyer-protection fee and shipping are left out. total counts every match. Database only; asking prices, not sales.',
+    description: 'Strong+ deals right now, best first: listings a watch scan saw in the last 12 h at deal strength Strong (3) or better (minTier raises it), leaving out ones you hid or passed, AI-irrelevant ones, and ones the AI description check rejected (unless includeRejected). Ordered by tier, then untriaged before Buy/Maybe, then percent below typical, then newest, like Deals → Top deals. Each row has typical, discountPercent, tier, estimatedNet (resale on the same marketplace after its buying costs and seller fee, less the price) and resaleBasis, the resale price it assumes and where that comes from: your own recent sales of the model, else a linked research band\'s probable-sale p25, else 88% of typical. A row whose item is also listed on another marketplace (a copy seen in the last 3 days) adds duplicateCount and duplicateCheapest, the copy with the lowest asking price; its note says when Vinted\'s buyer-protection fee and shipping are left out. total counts every match. Database only; asking prices, not sales.',
     inputSchema: {
       minTier: dealTier.optional().default('strong'),
       marketplace: marketplace.optional(),
@@ -730,7 +730,7 @@ export function registerScoutDebugMcpTools(server: McpServer, debug: ScoutDebug)
   });
 
   server.registerTool('scout_debug_runtime', {
-    description: 'Debug: process uptime, memory, Node version, non-secret environment configuration, readiness, settings, and the in-memory log buffer.',
+    description: 'Debug: process uptime, memory, Node version, non-secret environment configuration, readiness, settings, and the log: this process\'s in-memory buffer (source "memory") plus warnings and errors stored across restarts (source "stored", with a repeats count).',
     annotations: { readOnlyHint: true },
   }, async () => {
     try { return text(debug.runtime()); } catch (error) { return toolError(error); }

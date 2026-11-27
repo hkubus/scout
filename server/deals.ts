@@ -1,6 +1,8 @@
 import type { DealLabel, Listing, ListingDecision, ListingDescriptionVerificationStatus, ListingFlagName, Marketplace, SellerType } from '../src/types';
+import type { ResaleBasis } from '../src/profit';
 import type { StoredListingFlagName } from './flags';
 import { compactDuplicate, compactDuplicateNote, type CompactDuplicate } from './mcpFormat';
+import { descriptionUnverifiedReason } from './notifications';
 import type { ScoutService } from './service';
 import { MATCH_VISIBILITY_MS } from './service';
 
@@ -38,8 +40,10 @@ export interface CompactListing {
   tier: DealTier | null;
   dealLabel: DealLabel;
   typicalSource: 'own-history' | 'reference-band' | null;
-  /** Whole złoty from reselling at typical on this marketplace after its fee preset, less the price; an estimate. */
+  /** Whole złoty from buying here and reselling on this marketplace at resaleBasis.resalePrice, after buying costs and the fee preset; an estimate. */
   estimatedNet: number | null;
+  /** The resale price and buying costs estimatedNet assumes: own-sales, sale-band (probable-sale p25) or typical-haircut (88% of typical). */
+  resaleBasis: ResaleBasis | null;
   watchId: string | null;
   watch: string;
   variantKey: string | null;
@@ -57,6 +61,11 @@ export interface CompactListing {
   seenAt: string;
   decision: ListingDecision | null;
   verification: ListingDescriptionVerificationStatus | null;
+  /**
+   * Only on rows whose description check gave no verdict (verification
+   * unknown or fallback): why. Their alerts still went out, marked unverified.
+   */
+  unverified?: string;
   /** Only on rows you hid. */
   hidden?: true;
   /**
@@ -76,6 +85,11 @@ export function withDuplicateNote<T extends Listing>(listing: T): T {
   return { ...listing, duplicateCheapest: compactDuplicateNote(listing, listing.duplicateCheapest) };
 }
 
+function unverifiedField(listing: Listing): { unverified?: string } {
+  const reason = descriptionUnverifiedReason({ status: listing.aiDescriptionVerificationStatus, verification: listing.aiDescriptionVerification, error: listing.aiDescriptionVerificationError });
+  return reason ? { unverified: reason } : {};
+}
+
 export function compactListing(listing: Listing): CompactListing {
   const typical = listing.typical !== null && listing.typical > 0 ? listing.typical : null;
   return {
@@ -90,6 +104,7 @@ export function compactListing(listing: Listing): CompactListing {
     dealLabel: listing.dealLabel,
     typicalSource: listing.typicalSource ?? null,
     estimatedNet: listing.estimatedNet ?? null,
+    resaleBasis: listing.resaleBasis ?? null,
     watchId: listing.watchId ?? null,
     watch: listing.watch,
     variantKey: listing.variantKey ?? null,
@@ -105,6 +120,7 @@ export function compactListing(listing: Listing): CompactListing {
     seenAt: listing.observedAt,
     decision: listing.decision ?? null,
     verification: listing.aiDescriptionVerificationStatus ?? null,
+    ...unverifiedField(listing),
     ...(listing.hidden ? { hidden: true as const } : {}),
     ...(listing.duplicateCount && listing.duplicateCheapest
       ? { duplicateCount: listing.duplicateCount, duplicateCheapest: compactDuplicate(listing, listing.duplicateCheapest) }
