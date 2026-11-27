@@ -1002,7 +1002,8 @@ test('aggregates watch analytics by daily listing snapshots', () => {
     insertObservation.run(listingThree.id, 'analytics-watch', 1600, second);
 
     const analytics = context.service.watchAnalytics('analytics-watch', 30);
-    assert.equal(analytics.totalObservations, 6);
+    // Daily prices: listing one's two rows on day one are one observation.
+    assert.equal(analytics.totalObservations, 5);
     assert.deepEqual(analytics.points.map((point) => point.listingCount), [2, 3]);
     assert.deepEqual(analytics.points.map((point) => point.medianPrice), [1225, 1600]);
     assert.equal(analytics.current.lowerPrice, 1400);
@@ -1765,6 +1766,8 @@ test('a watch scan stores quick flags and rewrites them when the listing changes
   const context = fixture();
   try {
     seedWatch(context.db, 'flag-scan', { query: 'gpu' });
+    // An excluded term of its own, so the watch keeps the damaged listing whose flags this checks.
+    context.db.prepare("UPDATE watches SET excluded_terms = 'etui' WHERE id = 'flag-scan'").run();
     const fresh = new Date().toISOString();
     const offer = { title: 'GPU RTX 3070 na części', description: 'Karta nie włącza się.', state: 'Uszkodzone' as string | null };
     const service = context.service as any;
@@ -2113,7 +2116,7 @@ test('watch analytics daily rows and bounds match the observation-driven queries
   const context = fixture();
   try {
     seedWatchStatsScenario(context.db);
-    const { proxy, captured } = captureRows(context.db, 'COUNT(*) AS n');
+    const { proxy, captured } = captureRows(context.db, 'MAX(o.observed_at) AS observed_at\n      FROM watch_listings wl');
     const service = new ScoutService(proxy, () => {});
     const filters = `FROM observations o
       JOIN listings l ON l.id = o.listing_id
@@ -2138,10 +2141,11 @@ test('watch analytics daily rows and bounds match the observation-driven queries
         assert.equal(captured.length, 1);
         const params = [watch.id, new Date(Date.now() - days * 24 * 60 * 60_000).toISOString(), watch.shipping_only ? 1 : 0, watch.min_price_pln, watch.min_price_pln, watch.max_price_pln, watch.max_price_pln];
         const bounds = legacyBounds.get(...params) as { total: number; first_at: string | null; last_at: string | null };
-        assert.equal(analytics.totalObservations, Number(bounds.total));
+        const daily = legacyDaily.all(...params) as any[];
+        assert.equal(analytics.totalObservations, daily.length);
         assert.equal(analytics.firstObservedAt, bounds.first_at);
         assert.equal(analytics.lastObservedAt, bounds.last_at);
-        assert.deepEqual((captured[0] as any[]).map(({ n: _n, ...row }) => row), (legacyDaily.all(...params) as any[]).map((row) => ({ ...row })));
+        assert.deepEqual((captured[0] as any[]).map((row) => ({ ...row })), daily.map((row) => ({ ...row })));
       }
     }
   } finally { context.close(); }
@@ -2344,7 +2348,7 @@ test('applies numbered migrations idempotently and resumes interrupted scans tru
   const databasePath = join(directory, 'scout.sqlite');
   let db = openDatabase(databasePath);
   try {
-    assert.deepEqual((db.prepare('SELECT id FROM migrations ORDER BY id').all() as Array<{ id: string }>).map((row) => row.id), ['001_init', '002_correctness', '003_auto_negotiation', '004_daily_digests', '005_ai_cache', '006_ai_cache_reuse', '007_exceptional_description_verification', '008_listing_detail_snapshots', '009_recovery_integrity', '010_listing_feed_index', '011_connector_health_index', '012_observations_watch_listing', '013_market_listing_snapshots', '014_typo_variants', '015_reference_series', '016_drop_observation_link_trigger', '017_reference_series_cleanup', '018_jev_shadow_log', '019_drop_ai_normalization', '019_watch_variants', '020_drop_messaging_negotiation', '021_listing_visibility', '022_jev_fuzzy_cache', '023_per_marketplace_intervals', '024_manual_relevance_cache', '025_variant_source', '026_auth_sessions', '027_auto_variant_groups', '028_olx_category', '029_drop_location_filter', '030_listing_signals', '030_perf_indexes', '031_flips', '032_flip_listings', '033_verification_checks', '033_watch_alert_targets', '034_flip_ready_to_list', '034_listing_seller', '035_connected_apps', '035_negotiation_outcomes', '036_shared_sessions', '037_marketplace_session_checks', '038_watch_listing_scores', '039_listing_duplicates', '040_listing_flags']);
+    assert.deepEqual((db.prepare('SELECT id FROM migrations ORDER BY id').all() as Array<{ id: string }>).map((row) => row.id), ['001_init', '002_correctness', '003_auto_negotiation', '004_daily_digests', '005_ai_cache', '006_ai_cache_reuse', '007_exceptional_description_verification', '008_listing_detail_snapshots', '009_recovery_integrity', '010_listing_feed_index', '011_connector_health_index', '012_observations_watch_listing', '013_market_listing_snapshots', '014_typo_variants', '015_reference_series', '016_drop_observation_link_trigger', '017_reference_series_cleanup', '018_jev_shadow_log', '019_drop_ai_normalization', '019_watch_variants', '020_drop_messaging_negotiation', '021_listing_visibility', '022_jev_fuzzy_cache', '023_per_marketplace_intervals', '024_manual_relevance_cache', '025_variant_source', '026_auth_sessions', '027_auto_variant_groups', '028_olx_category', '029_drop_location_filter', '030_listing_signals', '030_perf_indexes', '031_flips', '032_flip_listings', '033_verification_checks', '033_watch_alert_targets', '034_flip_ready_to_list', '034_listing_seller', '035_connected_apps', '035_negotiation_outcomes', '036_shared_sessions', '037_marketplace_session_checks', '038_watch_listing_scores', '039_listing_duplicates', '040_listing_flags', '041_ai_call_cache_and_timing', '042_app_log']);
     assert.equal((db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys, 1);
     db.prepare('INSERT INTO scans (watch_id, watch_kind, marketplace, status, started_at) VALUES (?, ?, ?, ?, ?)').run('restart-watch', 'watch', 'OLX', 'running', new Date().toISOString());
     db.close();
@@ -2841,7 +2845,7 @@ test('reports database and scheduler readiness separately from the lightweight h
     const after = context.service.readiness();
     assert.equal(after.status, 'ready');
     assert.equal(after.scheduler.healthy, true);
-    assert.equal(after.migrations.count, 45);
+    assert.equal(after.migrations.count, 47);
   } finally { context.close(); }
 });
 
@@ -3255,7 +3259,7 @@ test('verifies high-priority deals live with Jev and vision escalation', async (
   const context = fixture({
     classifyListingRelevanceWithJev: async () => ({ relevant: true, p: 0.9, unsure: false }),
     verifyListingDescriptionWithJev: async (ctx: any) => ctx.description?.includes('suspicious')
-      ? { decision: 'reject', confidence: 0.4, unsure: true }
+      ? { decision: 'unknown', confidence: 0.4, unsure: true }
       : { decision: 'pass', confidence: 0.85, unsure: false },
     verifyListingDescriptionWithVision: async (input: any) => {
       visionCalls.push({ imageUrls: input.imageUrls });
@@ -3285,7 +3289,8 @@ test('verifies high-priority deals live with Jev and vision escalation', async (
     // Vision outage keeps today's fail-open alert behavior.
     assert.equal(await (failing.service as any).verifyHighPriorityDealOnce(candidate), true);
     // A malformed vision reply after an unsure Jev answer falls back to the
-    // Jev lean instead of holding the alert as unknown.
+    // Jev lean instead of holding the alert as unknown (an unsure reject
+    // never reaches vision and holds it).
     const leaningPass = { ...candidate, listing: liveListing({ listingId: 'live-3', url: 'https://www.olx.pl/d/oferta/live-3' }) };
     const leaningReject = { ...candidate, listing: liveListing({ listingId: 'live-4', url: 'https://www.olx.pl/d/oferta/live-4' }) };
     assert.equal(await (unsureJev.service as any).verifyHighPriorityDealOnce(leaningPass), true);
@@ -3299,7 +3304,7 @@ test('verifies high-priority deals live with Jev and vision escalation', async (
   }
 });
 
-test('evaluates same-title live listings separately per URL with one Jev call each', async () => {
+test('shares one live Jev relevance call between listings with the same input', async () => {
   const restore = liveJevEnv();
   let calls = 0;
   const context = fixture({
@@ -3320,21 +3325,22 @@ test('evaluates same-title live listings separately per URL with one Jev call ea
       ],
       { query: 'PS5', includedTerms: '', excludedTerms: '' }, undefined, true,
     );
-    assert.equal(calls, 2);
-    assert.equal(result.listings.length, 1);
-    assert.equal(result.listings[0].listingId, 'dup-a');
-    assert.equal(result.excluded, 1);
+    // The judgment reads no URL or thumbnail, so the same input is one call.
+    assert.equal(calls, 1);
+    assert.deepEqual(result.listings.map((item: any) => item.listingId), ['dup-a', 'dup-b']);
+    assert.equal(result.excluded, 0);
   } finally {
     restore();
     context.close();
   }
 });
 
-test('live mode ignores cross-listing cache rows scoped by input hash', async () => {
+test('live mode reuses cross-listing relevance rows for the same input hash and model', async () => {
   const restore = liveJevEnv();
   const now = new Date().toISOString();
+  let calls = 0;
   const context = fixture({
-    classifyListingRelevanceWithJev: async () => ({ relevant: false, p: 0.1, unsure: false }),
+    classifyListingRelevanceWithJev: async () => { calls += 1; return { relevant: false, p: 0.1, unsure: false }; },
   });
   try {
     seedWatch(context.db, 'other-watch');
@@ -3343,12 +3349,21 @@ test('live mode ignores cross-listing cache rows scoped by input hash', async ()
       query: 'PS5', includedTerms: '', excludedTerms: '',
     });
     context.db.prepare(`INSERT INTO listing_relevance (watch_id, marketplace, listing_id, input_hash, model, relevant, reason, error, checked_at, relevance_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run('other-watch', 'OLX', 'other-1', hash, '~typesafe/jev-latest', 1, 'stale cross-listing row', null, now, 'relevant');
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run('other-watch', 'OLX', 'other-1', hash, '~typesafe/jev-latest', 1, 'cross-listing row', null, now, 'relevant');
     const result = await (context.service as any).filterListingsByAiRelevance(
       [liveListing()], { query: 'PS5', includedTerms: '', excludedTerms: '' }, undefined, true,
     );
-    assert.equal(result.listings.length, 0);
-    assert.equal(result.excluded, 1);
+    assert.equal(calls, 0);
+    assert.equal(result.listings.length, 1);
+    assert.equal(result.excluded, 0);
+    // A row from another model (legacy DeepSeek) is never a live verdict.
+    context.db.prepare("UPDATE listing_relevance SET model = 'deepseek-v4-flash'").run();
+    context.db.prepare('DELETE FROM manual_relevance_cache').run();
+    const fresh = await (context.service as any).filterListingsByAiRelevance(
+      [liveListing()], { query: 'PS5', includedTerms: '', excludedTerms: '' }, undefined, true,
+    );
+    assert.equal(calls, 1);
+    assert.equal(fresh.excluded, 1);
   } finally {
     restore();
     context.close();
@@ -3887,8 +3902,9 @@ test('watch verification checks reach Jev and vision, store failed checks as iss
     const withoutChecks = listingDescriptionVerificationInputHash({ marketplace: 'OLX', title: seen[0].title, condition: seen[0].condition, description: seen[0].description, query: 'iphone 13', includedTerms: null, excludedTerms: null });
     assert.notEqual(stored.ai_description_verification_input_hash, withoutChecks);
 
-    // An unsure answer escalates to vision with the same checks.
-    const unsure = { ...candidate, listing: liveListing({ listingId: 'live-2', url: 'https://www.olx.pl/d/oferta/live-2' }) };
+    // An unsure answer escalates to vision with the same checks. (Another
+    // title: live-1's verdict for the same input would answer otherwise.)
+    const unsure = { ...candidate, listing: liveListing({ listingId: 'live-2', url: 'https://www.olx.pl/d/oferta/live-2', title: 'PS5 console digital' }) };
     (context.service as any).jevVerification = async (ctx: any) => { seen.push({ ...ctx }); return { decision: 'unknown', confidence: 0.7, unsure: true, issues: ['Could not confirm: includes charger'] }; };
     assert.equal(await (context.service as any).verifyHighPriorityDealOnce(unsure), false);
     assert.deepEqual(visionInputs[0].checks, checks);
@@ -4518,7 +4534,10 @@ test('target prices alert while learning on every channel, and the minimum savin
     const deal = store('big-saving', 670);
     assert.ok(deal);
     assert.equal(deal.targetPrice, null);
-    assert.equal(deal.estimatedNet, Math.round(deal.typical - 670));
+    // 88% of the typical, less OLX's buyer fee (3,99 zł + 4,6% of 670 = 34,81 zł) and the 670 zł price.
+    const olxBuyIn = 34.81;
+    assert.equal(deal.estimatedNet, Math.round(Math.round(deal.typical * 0.88) - olxBuyIn - 670));
+    assert.deepEqual(deal.resaleBasis, { source: 'typical-haircut', resalePrice: Math.round(deal.typical * 0.88), samples: null, buyCosts: 35, label: '88% of typical' });
     // The floor does not touch the feed: the small-saving row is still scored.
     const feed = context.service.listingsPage({ page: 1, pageSize: 100 }).listings;
     const smallSaving = feed.find((item) => item.listingId === 'small-saving')!;
@@ -4529,8 +4548,20 @@ test('target prices alert while learning on every channel, and the minimum savin
     context.db.prepare('UPDATE watches SET target_price_pln = 700 WHERE id = ?').run('target-watch');
     const refreshed = context.service.listingsPage({ page: 1, pageSize: 100 }).listings;
     const bigSaving = refreshed.find((item) => item.listingId === 'big-saving')!;
-    assert.equal(bigSaving.estimatedNet, Math.round(bigSaving.typical! * 0.9 - 670));
+    const resale = Math.round(bigSaving.typical! * 0.88);
+    assert.equal(bigSaving.estimatedNet, Math.round(resale - Math.round(resale * 10) / 100 - olxBuyIn - 670));
     assert.equal(bigSaving.targetHit, true);
+    // A recent sale of the same thing from this watch replaces the haircut; an
+    // unrelated or old sale does not count.
+    const sell = (title: string, watchId: string | null, soldOn: string, price: number) => context.db.prepare(`INSERT INTO flips (title, watch_id, buy_channel, bought_on, buy_price_pln, sold_on, sale_channel, sale_price_pln, sale_fee_pln, created_at, updated_at)
+      VALUES (?, ?, 'OLX', ?, 500, ?, 'OLX', ?, 0, ?, ?)`).run(title, watchId, soldOn, soldOn, price, new Date().toISOString(), new Date().toISOString());
+    const today = new Date().toISOString().slice(0, 10);
+    sell('CPU from this watch', 'target-watch', today, 900);
+    sell('Monitor', null, today, 5000);
+    sell('CPU sold long ago', 'target-watch', '2025-01-01', 100);
+    const withSale = context.service.listingsPage({ page: 1, pageSize: 100 }).listings.find((item) => item.listingId === 'big-saving')!;
+    assert.deepEqual(withSale.resaleBasis, { source: 'own-sales', resalePrice: 900, samples: 1, buyCosts: 35, label: 'your recent sale' });
+    assert.equal(withSale.estimatedNet, Math.round(900 - 90 - olxBuyIn - 670));
     assert.equal(refreshed.find((item) => item.listingId === 'base-0')!.targetHit, false);
     const watch = context.service.watchById('target-watch')!;
     assert.equal(watch.targetPrice, 700);

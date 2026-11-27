@@ -1,3 +1,5 @@
+import type { ResaleBasis } from "./profit";
+
 export type Theme = 'light' | 'dark' | 'system';
 export type View = 'overview' | 'search' | 'watches' | 'market-research' | 'analytics' | 'listings' | 'flips' | 'connectors' | 'logs' | 'settings';
 export type Marketplace = 'OLX' | 'Allegro Lokalnie' | 'Vinted';
@@ -117,10 +119,13 @@ export interface Listing {
   /** From the marketplace's business-account flag; null when unknown. */
   sellerType?: SellerType | null;
   /**
-   * What reselling at the typical asking price on the same marketplace would
-   * net after its seller fee, in whole zł; null without a typical. Display-only.
+   * What buying here and reselling on the same marketplace would net after
+   * its buying costs and seller fee, in whole zł, at the resale price in
+   * resaleBasis; null without a typical. Display-only.
    */
   estimatedNet?: number | null;
+  /** The resale price and buying costs estimatedNet assumes, and where the price comes from. */
+  resaleBasis?: ResaleBasis | null;
   /** The price is at or below the watch's target price. */
   targetHit?: boolean;
   /**
@@ -249,6 +254,8 @@ export interface AgentListingVerification {
   watch: { id: string; name: string } | null;
   /** pass, reject or unknown; fallback after a provider outage. */
   status: ListingDescriptionVerificationStatus | null;
+  /** For unknown and fallback: why there is no verdict. Scans still alert such deals, marked unverified; only a reject holds them. */
+  unverifiedReason: string | null;
   verification: ListingDescriptionVerification | null;
   checks: VerificationCheck[];
   model: string | null;
@@ -384,6 +391,7 @@ export interface WatchAnalytics {
   rangeDays: number;
   firstObservedAt: string | null;
   lastObservedAt: string | null;
+  /** Daily price observations in the window: one per listing per day. */
   totalObservations: number;
   current: {
     medianPrice: number | null;

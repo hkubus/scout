@@ -591,7 +591,7 @@ struct ListingPreview: View {
                     }
                 }
                 if let net = listing.estimatedNet {
-                    EstimatedNetText(net: net, suffix: "net at typical")
+                    EstimatedNetText(net: net, suffix: listing.estimatedNetSuffix)
                         .font(.caption.weight(.medium))
                 }
                 Text(verbatim: ([listing.marketplace.rawValue, listing.condition, listing.location] as [String?]).compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
@@ -751,7 +751,8 @@ struct VerificationVerdict {
             symbol = "exclamationmark.octagon.fill"
             color = .red
         default:
-            title = "Inconclusive"
+            // Such deals still alert, marked unverified; only a reject holds them.
+            title = "Not verified"
             symbol = "questionmark.circle"
             color = .secondary
         }
