@@ -22,6 +22,7 @@ Environment=SCOUT_AUTH=on
 Environment=TZ=Europe/Warsaw
 Environment=SCOUT_DB_PATH=/var/lib/scout/scout.sqlite
 EnvironmentFile=-/etc/scout/scout.env
+EnvironmentFile=-/etc/scout/pcparts.env
 
 UMask=0077
 StateDirectory=scout
@@ -30,7 +31,7 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/scout
+ReadWritePaths=/var/lib/scout /var/lib/scout-pcparts
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=true

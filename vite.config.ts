@@ -24,6 +24,11 @@ export default defineConfig(({ isSsrBuild }) => ({
   // in-place rebuild that fails before the restart must not leave it pointing
   // at a deleted content-hashed file.
   build: isSsrBuild
-    ? { rollupOptions: { output: { chunkFileNames: '[name].js' } } }
+    ? {
+        rollupOptions: {
+          input: { index: 'server/index.ts', pcparts: 'server/pcparts-worker.ts' },
+          output: { entryFileNames: '[name].js', chunkFileNames: '[name].js' },
+        },
+      }
     : { outDir: 'dist', emptyOutDir: true },
 }));

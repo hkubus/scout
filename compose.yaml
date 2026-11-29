@@ -24,9 +24,12 @@ services:
       SCOUT_OPENROUTER_API_KEY: ${SCOUT_OPENROUTER_API_KEY:-}
       SCOUT_OPENROUTER_MODEL: ${SCOUT_OPENROUTER_MODEL:-deepseek/deepseek-v4-flash}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      SCOUT_PCPARTS_DB_PATH: ${SCOUT_PCPARTS_DB_PATH:-}
+      SCOUT_PCPARTS_CATALOG_ADDITIONS_DIR: ${SCOUT_PCPARTS_CATALOG_ADDITIONS_DIR:-}
       SCOUT_BROWSER_WS: ws://chromium:3000?token=${SCOUT_BROWSER_TOKEN:?Set SCOUT_BROWSER_TOKEN in .env (openssl rand -hex 24)}
     volumes:
       - scout-data:/app/data
+      - scout-pcparts-data:/app/pcparts-data
     read_only: true
     tmpfs:
       - /tmp
@@ -78,5 +81,40 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  pcparts:
+    build: .
+    profiles: ["pcparts"]
+    command: ["node", "dist-server/pcparts.js", "daemon"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 150s
+    environment:
+      NODE_ENV: production
+      TZ: Europe/Warsaw
+      SCOUT_PCPARTS_DB_PATH: /app/pcparts-data/pcparts.sqlite
+      SCOUT_PCPARTS_CATALOG_ADDITIONS_DIR: /app/pcparts-data/catalog-additions
+      SQLITE_TMPDIR: /app/pcparts-data/tmp
+      SCOUT_PCPARTS_OPENROUTER_API_KEY: ${SCOUT_PCPARTS_OPENROUTER_API_KEY:-}
+      SCOUT_PCPARTS_JEV_MODEL: ${SCOUT_PCPARTS_JEV_MODEL:-typesafe/jev-1.14}
+      SCOUT_PCPARTS_JEV_DAILY_CAP_USD: ${SCOUT_PCPARTS_JEV_DAILY_CAP_USD:-2}
+      SCOUT_PCPARTS_SWEEP_INTERVAL_HOURS: ${SCOUT_PCPARTS_SWEEP_INTERVAL_HOURS:-24}
+    volumes:
+      - scout-pcparts-data:/app/pcparts-data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   scout-data:
+  scout-pcparts-data:

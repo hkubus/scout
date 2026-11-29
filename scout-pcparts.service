@@ -1,0 +1,38 @@
+[Unit]
+Description=Scout PC-parts market tracker worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=scout
+Group=scout
+WorkingDirectory=/opt/scout
+ExecStart=/usr/bin/node /opt/scout/dist-server/pcparts.js daemon
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=150s
+KillSignal=SIGTERM
+
+Environment=NODE_ENV=production
+Environment=TZ=Europe/Warsaw
+Environment=SCOUT_PCPARTS_DB_PATH=/var/lib/scout-pcparts/pcparts.sqlite
+Environment=SQLITE_TMPDIR=/var/lib/scout-pcparts/tmp
+EnvironmentFile=-/etc/scout/pcparts.env
+EnvironmentFile=-/etc/scout/pcparts-worker.env
+
+UMask=0077
+StateDirectory=scout-pcparts
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/scout-pcparts
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
