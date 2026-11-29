@@ -26,6 +26,7 @@ import { LISTING_FLAGS, STORED_LISTING_FLAGS } from './flags';
 import { fetchDiscardSummary } from './fetch-diagnostics';
 import { VERIFICATION_CHECKS_MAX, VERIFICATION_CHECK_MAX_CHARS } from './ai';
 import { createLocalPcpartsSourceFromEnv } from './pcparts/reference';
+import { registerPcpartsRoutes } from './pcparts/routes';
 
 const port = Number(process.env.PORT ?? 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -413,6 +414,7 @@ app.get('/api/external-price', async (request, reply) => {
   if (!parsed.success) return reply.code(400).send({ error: 'A listing key or a title is required' });
   return service.externalPrice({ listingKey: parsed.data.key, title: parsed.data.q, price: parsed.data.price });
 });
+registerPcpartsRoutes(app, externalPrice);
 app.post('/api/ai/compare-verification', async (request, reply) => {
   const parsed = z.object({ key: z.string().min(3).max(500) }).strict().safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'A valid listing key is required' });

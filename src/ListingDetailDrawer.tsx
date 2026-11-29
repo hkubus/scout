@@ -16,6 +16,7 @@ import {
 import { api } from "./api";
 import { watchPresetFromListing, type WatchPreset } from "./presets";
 import { PriceSparkline } from "./PriceSparkline";
+import MarketReferencePanel from "./MarketReferencePanel";
 import { marketplaceColors } from "./data";
 import { askingPriceComparison, formatAge, listingAge, vintedFeesNote } from "./listingSignals";
 import { DEFAULT_FEE_PRESETS, FLIP_CHANNELS, saleFee, type FeePresets, type FlipChannel } from "./profit";
@@ -369,6 +370,8 @@ export default function ListingDetailDrawer({
               <p className="drawer-section-copy">{loading ? "Loading…" : `Unchanged at ${formatPln(currentListing.price)} since Scout first saw it.`}</p>
             )}
           </section>
+
+          <MarketReferencePanel listing={currentListing} />
 
           {detail.variantGroups?.length && currentListing.watchId ? (
             <section className="drawer-section">

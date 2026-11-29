@@ -22,7 +22,7 @@ import { api } from "./api";
 import { marketplaceColors } from "./data";
 import { AnalyticsTrendChart, formatAnalyticsDate, formatAnalyticsPrice } from "./AnalyticsTrendChart";
 import { NegotiationOutcomesCard } from "./NegotiationFigures";
-import type { Watch, WatchAnalytics } from "./types";
+import type { ExternalPriceFigure, Watch, WatchAnalytics } from "./types";
 import { formatPln, PageHeader } from "./ui";
 
 const intervalLabel = (watch: Watch): string => {
@@ -155,6 +155,63 @@ export default function WatchesPage({
     </>
   );
 }
+/** Bounded 2-wide queue so learning watches do not fan out simultaneously. */
+export function createConcurrencyQueue(limit = 2) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const run = () => {
+        active++;
+        task()
+          .then(resolve, reject)
+          .finally(() => {
+            active--;
+            const next = waiting.shift();
+            if (next) next();
+          });
+      };
+      if (active < limit) run();
+      else waiting.push(run);
+    });
+  };
+}
+
+const externalWatchQueue = createConcurrencyQueue(2);
+
+export function ExternalTypicalChipView({ external }: { external: ExternalPriceFigure | null }) {
+  if (!external || external.typicalPrice === null) return null;
+  return (
+    <span
+      className="variant-chip"
+      title="OLX asking prices from olxdemon, another app. Display only: deals are not scored against it."
+    >
+      <strong>olxdemon</strong>
+      <small>~{formatPln(external.typicalPrice)}</small>
+    </span>
+  );
+}
+
+function ExternalTypicalChip({ query }: { query: string }) {
+  const [external, setExternal] = useState<ExternalPriceFigure | null>(null);
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    void externalWatchQueue(() => api.externalPrice({ q: query }, controller.signal))
+      .then((res) => {
+        if (active) setExternal(res.configured ? res.external : null);
+      })
+      .catch(() => {
+        if (active) setExternal(null);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [query]);
+  return <ExternalTypicalChipView external={external} />;
+}
+
 function WatchRow({
   watch,
   busy,
@@ -247,6 +304,11 @@ function WatchRow({
                 <small>{watch.p25.toLocaleString("pl-PL")}–{formatPln(watch.p75)}</small>
               </span>
             ) : null}
+            {learning && watch.sources.includes("OLX") ? <ExternalTypicalChip query={watch.query} /> : null}
+          </div>
+        ) : learning && watch.sources.includes("OLX") ? (
+          <div className="watch-variants" aria-label="External asking price reference">
+            <ExternalTypicalChip query={watch.query} />
           </div>
         ) : null}
       </div>
@@ -386,6 +448,7 @@ function WatchRow({
 export function WatchAnalyticsDialog({ watch, onClose }: { watch: Watch; onClose: () => void }) {
   const [days, setDays] = useState(30);
   const [analytics, setAnalytics] = useState<WatchAnalytics | null>(null);
+  const [external, setExternal] = useState<ExternalPriceFigure | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const sequenceRef = useRef(0);
@@ -406,6 +469,27 @@ export function WatchAnalyticsDialog({ watch, onClose }: { watch: Watch; onClose
     });
     return () => { controller.abort(); };
   }, [watch.id, days]);
+
+  useEffect(() => {
+    if (!watch.sources.includes("OLX")) {
+      setExternal(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    void api
+      .externalPrice({ q: watch.query }, controller.signal)
+      .then((res) => {
+        if (active) setExternal(res.configured ? res.external : null);
+      })
+      .catch(() => {
+        if (active) setExternal(null);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [watch.id, watch.query, watch.sources]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -446,8 +530,18 @@ export function WatchAnalyticsDialog({ watch, onClose }: { watch: Watch; onClose
                 <div className="analytics-stat"><span>Strong+ rate</span><strong>{current?.strongDealRate === null || current?.strongDealRate === undefined ? "Learning" : `${current.strongDealRate.toFixed(0)}%`}</strong><small>{current?.strongDealCount ?? 0} Strong+ listings</small></div>
               </div>
               <section className="analytics-section">
-                <div className="analytics-section-heading"><h3>Median asking price</h3><span>Middle 50% shaded</span></div>
-                <div className="analytics-chart-card"><AnalyticsTrendChart analytics={analytics} /></div>
+                <div className="analytics-section-heading">
+                  <h3>Median asking price</h3>
+                  <span>
+                    Middle 50% shaded
+                    {external && external.typicalPrice !== null
+                      ? ` · – – olxdemon median (${formatPln(external.typicalPrice)}, ${external.samples} OLX asking)`
+                      : ""}
+                  </span>
+                </div>
+                <div className="analytics-chart-card">
+                  <AnalyticsTrendChart analytics={analytics} referenceMedian={external?.typicalPrice ?? null} />
+                </div>
               </section>
               <div className="analytics-detail-grid">
                 <section className="analytics-section analytics-section--card">

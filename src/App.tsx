@@ -47,7 +47,7 @@ const navSections: Array<{ label: string; icon: typeof Tag; views: Array<{ id: V
   { label: "Deals", icon: Tag, views: [{ id: "overview", label: "Top deals" }, { id: "listings", label: "All listings" }] },
   { label: "Search", icon: Search, views: [{ id: "search", label: "Search" }] },
   { label: "Watches", icon: Bell, views: [{ id: "watches", label: "Watches" }] },
-  { label: "Market", icon: BarChart3, views: [{ id: "market-research", label: "Research" }, { id: "analytics", label: "Analytics" }] },
+  { label: "Market", icon: BarChart3, views: [{ id: "market-research", label: "Research" }, { id: "pcparts", label: "PC parts" }, { id: "analytics", label: "Analytics" }] },
   { label: "Flips", icon: Wallet, views: [{ id: "flips", label: "Flips" }] },
   { label: "System", icon: Settings2, views: [{ id: "settings", label: "Settings" }, { id: "connectors", label: "Connectors" }, { id: "logs", label: "Logs" }] },
 ];
@@ -85,6 +85,7 @@ function lazyWithPreload<C extends ComponentType<any>>(loader: () => Promise<{ d
 }
 
 const LazyMarketResearchPage = lazyWithPreload(() => import("./MarketResearchPage"));
+const LazyPcPartsPage = lazyWithPreload(() => import("./pcparts/PcPartsPage"));
 const LazyAnalyticsPage = lazyWithPreload(() => import("./AnalyticsPage"));
 const LazySettingsPage = lazyWithPreload(() => import("./SettingsPage"));
 const LazyConnectorsPage = lazyWithPreload(() => import("./ConnectorsPage"));
@@ -104,6 +105,7 @@ const routePages: Partial<Record<View, { preload: () => Promise<unknown> }>> = {
   search: LazySearchPage,
   watches: LazyWatchesPage,
   "market-research": LazyMarketResearchPage,
+  pcparts: LazyPcPartsPage,
   analytics: LazyAnalyticsPage,
   listings: LazyListingsPage,
   flips: LazyFlipsPage,
@@ -898,6 +900,11 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
         {view === "market-research" ? (
           <Suspense fallback={<div className="table-loading"><LoaderCircle size={18} className="spin" />Loading market research…</div>}>
             <LazyMarketResearchPage refreshKey={marketRefreshKey} onToast={notify} />
+          </Suspense>
+        ) : null}
+        {view === "pcparts" ? (
+          <Suspense fallback={<div className="table-loading"><LoaderCircle size={18} className="spin" />Loading PC parts market…</div>}>
+            <LazyPcPartsPage />
           </Suspense>
         ) : null}
         {view === "analytics" ? (

@@ -196,6 +196,26 @@ export const api = {
   marketSnapshotImageUrl: (imageId: number) => `/api/market-snapshot-images/${imageId}`,
   deleteWatch: (id: string) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('DELETE')),
   listingDetail: (key: string, watchId?: string | null) => request<ListingDetail>(`/api/listing-detail?key=${encodeURIComponent(key)}${watchId ? `&watchId=${encodeURIComponent(watchId)}` : ''}`),
+  externalPrice: (p: { key?: string; q?: string; price?: number }, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (p.key) params.set('key', p.key);
+    if (p.q) params.set('q', p.q.trim().slice(0, 240));
+    if (typeof p.price === 'number' && Number.isFinite(p.price) && p.price > 0) params.set('price', String(p.price));
+    return request<import('./types').ExternalPriceResponse>(`/api/external-price?${params}`, { signal });
+  },
+  pcpartsMeta: (signal?: AbortSignal) => request<Record<string, unknown>>('/api/pcparts/meta', { signal }),
+  pcpartsMarket: (cond = 'used', signal?: AbortSignal) => request<Record<string, unknown>>(`/api/pcparts/market?cond=${encodeURIComponent(cond)}`, { signal }),
+  pcpartsProducts: (p: { subcat?: string; cond?: string; q?: string; limit?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (p.subcat) params.set('subcat', p.subcat);
+    if (p.cond) params.set('cond', p.cond);
+    if (p.q) params.set('q', p.q.trim());
+    if (p.limit) params.set('limit', String(p.limit));
+    const qs = params.toString();
+    return request<Record<string, unknown>>(`/api/pcparts/products${qs ? `?${qs}` : ''}`, { signal });
+  },
+  pcpartsProduct: (key: string, cond = 'used', signal?: AbortSignal) => request<Record<string, unknown>>(`/api/pcparts/products/${encodeURIComponent(key)}?cond=${encodeURIComponent(cond)}`, { signal }),
+  pcpartsSupply: (subcat?: string, signal?: AbortSignal) => request<Record<string, unknown>>(`/api/pcparts/supply${subcat ? `?subcat=${encodeURIComponent(subcat)}` : ''}`, { signal }),
   compareVerification: (key: string) => request<VerificationComparison>('/api/ai/compare-verification', json('POST', { key }), 60_000),
   listingAction: (key: string) => request<ListingAction>(`/api/listing-actions?key=${encodeURIComponent(key)}`),
   setListingVariant: (key: string, watchId: string, variantId: string | null) => request<ListingDetail>('/api/listing-variant', json('PUT', { key, watchId, variantId })),

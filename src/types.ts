@@ -1,7 +1,7 @@
 import type { ResaleBasis } from "./profit";
 
 export type Theme = 'light' | 'dark' | 'system';
-export type View = 'overview' | 'search' | 'watches' | 'market-research' | 'analytics' | 'listings' | 'flips' | 'connectors' | 'logs' | 'settings';
+export type View = 'overview' | 'search' | 'watches' | 'market-research' | 'pcparts' | 'analytics' | 'listings' | 'flips' | 'connectors' | 'logs' | 'settings';
 export type Marketplace = 'OLX' | 'Allegro Lokalnie' | 'Vinted';
 export type DealLabel = 'Exceptional' | 'Very strong' | 'Strong' | 'Watch';
 export type NotificationPriority = 'strong' | 'very-strong' | 'exceptional';
