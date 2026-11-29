@@ -227,8 +227,8 @@ export function registerScoutMcpTools(server: McpServer, service: ScoutService) 
       limit: z.number().int().min(1).max(5).optional().describe('Matches to return (default 5).'),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async (input) => {
-    try { return text(service.priceReference(input)); } catch (error) { return toolError(error); }
+  }, async (input, extra) => {
+    try { return text(await service.priceReferenceWithExternal(input, extra.signal)); } catch (error) { return toolError(error); }
   });
 
   server.registerTool('scout_comparables', {

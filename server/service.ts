@@ -32,7 +32,8 @@ import { DUPLICATE_FEED_DAYS, DUPLICATE_WINDOW_DAYS, findDuplicatePairs } from '
 import { summarizeAnalytics, type AnalyticsRow } from './analytics';
 import { FLAGS_VERSION, accessoryFlag, flagsJson, listingFlags, mergeFlags, parseFlagsJson, storedListingFlags, type StoredListingFlagName } from './flags';
 import { PLAIN_VARIANT_RULE_MODEL, lacksQueryModelNumber, plainVariantMatch } from './aiRules';
-import type { AnalyticsAiQuality, AnalyticsData, AnalyticsMarketplaceRow, AnalyticsOverview, AnalyticsTriage, Connector, ConnectorRun, DailyDigestSettings, DashboardData, DealLabel, Listing, ListingAction, ListingDecision, ListingDescriptionVerification, ListingDetail, ListingDetailSnapshot, ListingDescriptionVerificationStatus, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketTrackedListing, MarketWatch, MarketWatchTrend, NotificationPriority, NotificationRecord, PriceHistoryPoint, SearchFilters, SearchSourceStatus, SearchTypoVariantStatus, SettingsData, VerificationComparison, VerificationTraceEntry, Watch, WatchAnalytics, WatchAnalyticsPoint, WatchAnalyticsSource, WatchDealCounts, WatchVariantStat, ResaleListingDraft, FlipImport, PriceReference, PriceReferenceFigure, PriceReferenceMatch, SaleBand, Comparables, ComparableListing, CompactListingDetail, DuplicateListing, ListingLiveCheck, ListingNegotiation, Relist, NegotiationFigures, NegotiationOutcome, NegotiationRole, PriceReferenceOutcomes, RecordedOutcome, AgentFlip, AgentFlips, ConversationResult, InboxResult, AgentListingVerification } from '../src/types';
+import type { ExternalPriceRequest, ExternalPriceSource } from './pcparts/reference';
+import type { AnalyticsAiQuality, AnalyticsData, AnalyticsMarketplaceRow, AnalyticsOverview, AnalyticsTriage, Connector, ConnectorRun, DailyDigestSettings, DashboardData, DealLabel, ExternalPriceResponse, Listing, ListingAction, ListingDecision, ListingDescriptionVerification, ListingDetail, ListingDetailSnapshot, ListingDescriptionVerificationStatus, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketTrackedListing, MarketWatch, MarketWatchTrend, NotificationPriority, NotificationRecord, PriceHistoryPoint, SearchFilters, SearchSourceStatus, SearchTypoVariantStatus, SettingsData, VerificationComparison, VerificationTraceEntry, Watch, WatchAnalytics, WatchAnalyticsPoint, WatchAnalyticsSource, WatchDealCounts, WatchVariantStat, ResaleListingDraft, FlipImport, PriceReference, PriceReferenceFigure, PriceReferenceMatch, SaleBand, Comparables, ComparableListing, CompactListingDetail, DuplicateListing, ListingLiveCheck, ListingNegotiation, Relist, NegotiationFigures, NegotiationOutcome, NegotiationRole, PriceReferenceOutcomes, RecordedOutcome, AgentFlip, AgentFlips, ConversationResult, InboxResult, AgentListingVerification } from '../src/types';
 import { flipCost, flipNet, listingConditionFromLabel, normalizeFeePresets, suggestedListingPrice, type FeePresets, type ResaleBasis } from '../src/profit';
 import { ResaleContext } from './resale';
 import { vintedFeesNote } from '../src/listingSignals';
@@ -575,6 +576,8 @@ export interface ScoutServiceDependencies {
   authEnabled?: boolean;
   /** Manual-search queue settings (tests shrink them); defaults come from the environment. */
   manualSearch?: Partial<SearchRunSettings>;
+  /** Local PC-parts market price reference (default null/off). */
+  externalPrice?: ExternalPriceSource | null;
 }
 
 function inboxServiceError(error: unknown) {
@@ -1048,6 +1051,7 @@ export class ScoutService {
   private readonly searchRuns: SearchRuns<ManualSearchPart, ManualSearchPart[]>;
   private readonly searchDeadlineDefaultMs: number;
   private readonly searchCache = new SearchCache<ManualSearchPart[]>({ ttlMs: searchCacheMs(), entries: SEARCH_CACHE_ENTRIES });
+  private readonly externalPriceSource: ExternalPriceSource | null;
 
   constructor(db: Database, emit: (event: string, payload: unknown) => void, dependencies: ScoutServiceDependencies = {}) {
     this.db = db;
@@ -1074,6 +1078,7 @@ export class ScoutService {
     this.detailHtml = dependencies.fetchListingDetailHtml ?? ((url, marketplace) => this.fetchPublicPage(url, marketplace));
     this.publicExposureWarning = dependencies.publicExposureWarning ?? false;
     this.authEnabled = dependencies.authEnabled ?? false;
+    this.externalPriceSource = dependencies.externalPrice ?? null;
     const inboxFetch = dependencies.inboxFetch ?? ((url: string, init: RequestInit) => fetch(url, init));
     this.inbox = new MarketplaceInbox({
       fetch: inboxFetch,
@@ -4030,6 +4035,50 @@ export class ScoutService {
   }
 
   /**
+   * Look up a PC-parts OLX market reference figure from the configured local pcparts DB.
+   * Never throws; returns `{ configured: false, external: null, note: null }` when off.
+   */
+  async externalPrice(request: ExternalPriceRequest, signal?: AbortSignal): Promise<ExternalPriceResponse> {
+    if (!this.externalPriceSource) return { configured: false, external: null, note: null };
+    try {
+      const { external, note } = await this.externalPriceSource.lookup(request, signal);
+      return { configured: true, external, note };
+    } catch {
+      return { configured: true, external: null, note: 'pcparts lookup failed' };
+    }
+  }
+
+  /**
+   * Async wrapper over `priceReference` for MCP `scout_price_reference`: attaches the local
+   * pcparts OLX figure as a separate `external` field without altering `best`.
+   */
+  async priceReferenceWithExternal(
+    input: Parameters<ScoutService['priceReference']>[0],
+    signal?: AbortSignal,
+  ): Promise<PriceReference> {
+    const ref = this.priceReference(input);
+    if (!this.externalPriceSource) return ref;
+    if (input.sources && !input.sources.includes('OLX')) {
+      return { ...ref, external: null, notes: [...ref.notes, 'external: olxdemon covers OLX only, so it was not asked.'] };
+    }
+    const { external, note } = await this.externalPrice({ title: input.query }, signal).catch(() => ({
+      configured: true,
+      external: null,
+      note: 'olxdemon lookup failed',
+    }));
+    return {
+      ...ref,
+      external,
+      notes: [
+        ...ref.notes,
+        external
+          ? "external is olxdemon's OLX asking-price figure, from another app; it is never part of best."
+          : `external: ${note ?? 'no olxdemon figure'}`,
+      ],
+    };
+  }
+
+  /**
    * Scout's typical asking price for a free-text product (scout_price_reference).
    * The query is matched to non-archived watches (with their model variants)
    * and research series by the scan's own term rules; figures are computed
@@ -6698,6 +6747,15 @@ export class ScoutService {
       publicExposureWarning: this.publicExposureWarning,
       authEnabled: this.authEnabled,
       marketplaceSessions: this.marketplaceSessions(),
+      externalPrices: this.externalPriceSource?.status() ?? {
+        configured: false,
+        origin: null,
+        tokenConfigured: false,
+        state: 'off',
+        lastOkAt: null,
+        lastError: null,
+        dataAsOf: null,
+      },
     };
   }
 

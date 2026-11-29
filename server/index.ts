@@ -25,6 +25,7 @@ import { LISTING_VERIFICATION_FILTERS } from './deals';
 import { LISTING_FLAGS, STORED_LISTING_FLAGS } from './flags';
 import { fetchDiscardSummary } from './fetch-diagnostics';
 import { VERIFICATION_CHECKS_MAX, VERIFICATION_CHECK_MAX_CHARS } from './ai';
+import { createLocalPcpartsSourceFromEnv } from './pcparts/reference';
 
 const port = Number(process.env.PORT ?? 3001);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -253,7 +254,8 @@ function emit(event: string, payload: unknown) {
     try { client.write(message); } catch { clients.delete(client); }
   }
 }
-const service = new ScoutService(db, emit, { publicExposureWarning: publicExposureWarning && !auth.enabled, authEnabled: auth.enabled });
+const externalPrice = createLocalPcpartsSourceFromEnv();
+const service = new ScoutService(db, emit, { publicExposureWarning: publicExposureWarning && !auth.enabled, authEnabled: auth.enabled, externalPrice });
 const debug = debugApiEnabled(auth.enabled) ? new ScoutDebug(db, service) : null;
 const flips = new FlipStore(db, (payload) => {
   emit('flips', payload);
@@ -401,6 +403,15 @@ app.get('/api/listing-detail', async (request, reply) => {
   const parsed = z.object({ key: z.string().min(3).max(500), watchId: z.string().trim().min(1).max(160).optional() }).safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
   return service.listingDetail(parsed.data.key, parsed.data.watchId);
+});
+app.get('/api/external-price', async (request, reply) => {
+  const parsed = z.object({
+    key: z.string().min(3).max(500).optional(),
+    q: z.string().trim().min(1).max(240).optional(),
+    price: z.coerce.number().positive().max(1_000_000).optional(),
+  }).refine((v) => Boolean(v.key || v.q)).safeParse(request.query);
+  if (!parsed.success) return reply.code(400).send({ error: 'A listing key or a title is required' });
+  return service.externalPrice({ listingKey: parsed.data.key, title: parsed.data.q, price: parsed.data.price });
 });
 app.post('/api/ai/compare-verification', async (request, reply) => {
   const parsed = z.object({ key: z.string().min(3).max(500) }).strict().safeParse(request.body);
@@ -1209,7 +1220,7 @@ const diagnosticsInterval = setInterval(() => {
 // Stop the timers first so no scheduler tick starts a scan (or a Chromium) while
 // shutting down; the final closeBrowser refuses relaunches and is time-bounded,
 // so the checkpoint and db.close() always run.
-app.addHook('onClose', async () => { clearInterval(scheduler); clearInterval(sseHeartbeat); clearInterval(diagnosticsInterval); clearInterval(sessionPurge); debug?.close(); for (const client of clients) client.end(); await service.closeBrowser({ final: true }); await checkpointer?.stop(); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* best-effort */ } db.close(); });
+app.addHook('onClose', async () => { clearInterval(scheduler); clearInterval(sseHeartbeat); clearInterval(diagnosticsInterval); clearInterval(sessionPurge); externalPrice?.close(); debug?.close(); for (const client of clients) client.end(); await service.closeBrowser({ final: true }); await checkpointer?.stop(); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* best-effort */ } db.close(); });
 let shuttingDown = false;
 const shutdown = async (signal: string) => {
   if (shuttingDown) return;

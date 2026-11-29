@@ -444,6 +444,45 @@ export interface PriceReferenceMatch extends PriceReferenceFigure {
   };
 }
 
+/** Local PC-parts market (olxdemon engine) OLX figure. Never part of `best`, never stored in scout.sqlite, never scored. */
+export interface ExternalPriceFigure extends PriceReferenceFigure {
+  source: 'olxdemon';
+  marketplace: 'OLX';
+  currency: 'PLN';
+  lookup: 'listing' | 'title' | 'key';
+  productKey: string | null;
+  conditionGroup: 'new' | 'used' | 'damaged' | 'all' | null;
+  typicalSource: 'probable-sale-band' | 'research-asking';
+  asOf: string | null;
+  stale: boolean;
+  probableSales: 'learning' | 'partial_window' | 'ready' | null;
+  dataVersion: string | null;
+  flags: string[];
+  comparison: {
+    price: number;
+    vsTypical: number;
+    position: 'below_p25' | 'p25_to_median' | 'median_to_p75' | 'above_p75' | null;
+    band: 'asking' | 'probable_sale';
+  } | null;
+  url: string | null;
+}
+
+export interface ExternalPriceResponse {
+  configured: boolean;
+  external: ExternalPriceFigure | null;
+  note: string | null;
+}
+
+export interface ExternalPriceSettings {
+  configured: boolean;
+  origin: string | null;
+  tokenConfigured: boolean;
+  state: 'off' | 'local' | 'config-error' | 'token-missing' | 'unknown' | 'ok' | 'failing' | 'token-rejected' | 'no-api';
+  lastOkAt: string | null;
+  lastError: string | null;
+  dataAsOf: string | null;
+}
+
 export interface PriceReference {
   query: string;
   /** The best-matching figure with a price from at least 4 samples, or null. Never a partial object. */
@@ -452,6 +491,8 @@ export interface PriceReference {
   /** Final prices of the operator's own negotiations; null until one is recorded. Never part of typicalPrice. */
   outcomes: PriceReferenceOutcomes | null;
   notes: string[];
+  /** PC-parts OLX market figure, when configured; never part of `best`. */
+  external?: ExternalPriceFigure | null;
 }
 
 export type NegotiationRole = 'buy' | 'sell';
@@ -1027,6 +1068,7 @@ export interface SettingsData {
   publicExposureWarning: boolean;
   authEnabled: boolean;
   marketplaceSessions: MarketplaceSession[];
+  externalPrices: ExternalPriceSettings;
 }
 
 export interface DailyDigestSettings {

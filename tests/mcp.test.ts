@@ -1,5 +1,6 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -298,6 +299,9 @@ test('scout_price_reference prices a matched watch and returns a null best when 
     try {
       const tool = (await client.listTools()).tools.find((entry) => entry.name === 'scout_price_reference')!;
       assert.deepEqual(tool.annotations, { readOnlyHint: true, idempotentHint: true });
+      // Changing this hash makes the owner re-approve scout_price_reference in Hatbot.
+      const definitionHash = createHash('sha256').update(JSON.stringify([tool.name, tool.description ?? '', tool.inputSchema])).digest('hex');
+      assert.equal(definitionHash, 'b5c8db2577fff164751fb1a8472d9f436b0921bfcffb64466b0d9bdc66ca40ec');
 
       const text = toolText(await client.callTool({ name: 'scout_price_reference', arguments: { query: 'RTX3080', sources: ['OLX'] } }) as never);
       const reference = JSON.parse(text);
