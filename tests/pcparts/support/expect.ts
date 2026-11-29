@@ -196,8 +196,23 @@ type ExpectResult = Matchers & {
   not: Matchers;
   rejects: {
     toThrow: (expected?: string | RegExp | (new (...args: never[]) => Error)) => Promise<void>;
+    toMatchObject: (expected: Record<string, unknown>) => Promise<void>;
+    toBeInstanceOf: (ctor: new (...args: never[]) => unknown) => Promise<void>;
   };
 };
+
+async function catchRejection(p: unknown): Promise<unknown> {
+  let threw = false;
+  let err: unknown;
+  try {
+    await (p as Promise<unknown>);
+  } catch (e) {
+    threw = true;
+    err = e;
+  }
+  if (!threw) assert.fail("Expected promise to reject");
+  return err;
+}
 
 export function expect(actual: unknown): ExpectResult {
   const base = makeMatchers(actual, false);
@@ -206,15 +221,7 @@ export function expect(actual: unknown): ExpectResult {
     not: makeMatchers(actual, true),
     rejects: {
       async toThrow(expected?: string | RegExp | (new (...args: never[]) => Error)) {
-        let threw = false;
-        let err: unknown;
-        try {
-          await (actual as Promise<unknown>);
-        } catch (e) {
-          threw = true;
-          err = e;
-        }
-        if (!threw) assert.fail("Expected promise to reject");
+        const err = await catchRejection(actual);
         if (expected === undefined) return;
         const msg = err instanceof Error ? err.message : String(err);
         let pass = false;
@@ -222,6 +229,15 @@ export function expect(actual: unknown): ExpectResult {
         else if (expected instanceof RegExp) pass = expected.test(msg);
         else pass = err instanceof expected;
         if (!pass) assert.fail(`Expected rejected error "${msg}" to match ${String(expected)}`);
+      },
+      async toMatchObject(expected: Record<string, unknown>) {
+        const err = await catchRejection(actual);
+        const pass = deepMatches(err, expected, true);
+        if (!pass) assert.fail(`Expected rejected error ${formatVal(err)} to match object ${formatVal(expected)}`);
+      },
+      async toBeInstanceOf(ctor: new (...args: never[]) => unknown) {
+        const err = await catchRejection(actual);
+        if (!(err instanceof ctor)) assert.fail(`Expected rejected error ${formatVal(err)} to be instance of ${ctor.name}`);
       },
     },
   };
