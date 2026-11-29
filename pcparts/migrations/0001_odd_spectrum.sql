@@ -1,0 +1,1 @@
+CREATE INDEX `jev_calls_listing` ON `jev_calls` (`listing_id`,`ok`,`at`);

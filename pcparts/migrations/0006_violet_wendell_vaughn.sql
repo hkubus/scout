@@ -1,0 +1,2 @@
+CREATE INDEX `classifications_listing_snapshot` ON `classifications` (`listing_id`,`is_current`,`id`,`product_key`,`condition`,`quantity`,`not_sale_prob`,`bundle_prob`,`needs_review`,`used_photos`);--> statement-breakpoint
+CREATE INDEX `listings_status_snapshot` ON `listings` (`status`,`subcat`,`business`,`created_time`,`first_seen_at`,`region_name`,`price_value`,`previous_price`,`price_type`,`olx_state`,`fallback_key`);

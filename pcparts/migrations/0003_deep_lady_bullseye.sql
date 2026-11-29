@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `classifications_one_current` ON `classifications` (`listing_id`) WHERE is_current = 1;

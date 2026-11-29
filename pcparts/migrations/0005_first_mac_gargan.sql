@@ -1,0 +1,1 @@
+CREATE INDEX `listings_url_token` ON `listings` (substr("url", instr("url", '-ID') + 3));
