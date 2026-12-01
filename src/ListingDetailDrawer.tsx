@@ -17,13 +17,15 @@ import { api } from "./api";
 import { watchPresetFromListing, type WatchPreset } from "./presets";
 import { PriceSparkline } from "./PriceSparkline";
 import MarketReferencePanel from "./MarketReferencePanel";
+import { suggestedResaleFromMarket } from "./pcpartsPricing";
 import { marketplaceColors } from "./data";
 import { askingPriceComparison, formatAge, listingAge, vintedFeesNote } from "./listingSignals";
-import { DEFAULT_FEE_PRESETS, FLIP_CHANNELS, saleFee, type FeePresets, type FlipChannel } from "./profit";
+import { DEFAULT_FEE_PRESETS, FLIP_CHANNELS, buyCost, saleFee, type FeePresets, type FlipChannel } from "./profit";
 import { dayMonth, formatDate } from "./format";
 import { decisionLabels, discountDisplay, formatPln, ListingThumbnail } from "./ui";
 import type {
   DuplicateListing,
+  ExternalPriceFigure,
   Flip,
   Listing,
   ListingDecision,
@@ -66,6 +68,8 @@ export default function ListingDetailDrawer({
   const [shippingCost, setShippingCost] = useState("");
   const [extraCost, setExtraCost] = useState("");
   const [resalePrice, setResalePrice] = useState(defaultResale(listing));
+  const [resaleTouched, setResaleTouched] = useState(false);
+  const [marketRef, setMarketRef] = useState<ExternalPriceFigure | null>(null);
   // Resell on the same platform by default; the fee comes from the operator's
   // presets on the Flips page. Display-only, like the rest of the calculator.
   const [sellOn, setSellOn] = useState<FlipChannel>(listing.marketplace);
@@ -88,7 +92,8 @@ export default function ListingDetailDrawer({
   };
   // An empty shipping field means the buying-cost preset the server's estimate used.
   const basis = currentListing.resaleBasis ?? null;
-  const presetBuyCosts = basis?.buyCosts ?? 0;
+  const marketSuggested = suggestedResaleFromMarket(marketRef);
+  const presetBuyCosts = basis?.buyCosts ?? Math.round(buyCost(currentListing.price, feePresets[currentListing.marketplace]));
   const totalCost = currentListing.price + (shippingCost === "" ? presetBuyCosts : toFiniteCost(shippingCost)) + toFiniteCost(extraCost);
   const expectedResale = resalePrice === "" ? null : Number(resalePrice);
   const resaleFee = expectedResale === null || !Number.isFinite(expectedResale) ? 0 : saleFee(expectedResale, feePresets[sellOn]);
@@ -96,6 +101,15 @@ export default function ListingDetailDrawer({
   // ROI is profit relative to what you spend; margin is profit relative to the sale price.
   const expectedRoi = expectedProfit === null || totalCost <= 0 ? null : (expectedProfit / totalCost) * 100;
   const expectedMargin = expectedProfit === null || expectedResale === null || expectedResale <= 0 ? null : (expectedProfit / expectedResale) * 100;
+  const resaleSourceNote = basis && expectedResale === basis.resalePrice
+    ? basis.label
+    : !basis && marketSuggested && expectedResale === marketSuggested.resalePrice
+      ? marketSuggested.basisLabel
+      : marketSuggested && expectedResale === marketSuggested.medianPrice
+        ? "OLX PC-parts median"
+        : marketSuggested && marketSuggested.p25Price !== null && expectedResale === marketSuggested.p25Price
+          ? "OLX PC-parts p25"
+          : null;
   const showDescriptionSafeguard = currentListing.dealStrength >= 4 || Boolean(detail.descriptionSnapshot);
   const verificationStatus = currentListing.aiDescriptionVerificationStatus;
   const discount = discountDisplay(currentListing);
@@ -144,6 +158,8 @@ export default function ListingDetailDrawer({
     setNote(listing.note ?? "");
     setHidden(listing.hidden ?? false);
     setResalePrice(defaultResale(listing));
+    setResaleTouched(false);
+    setMarketRef(null);
     setShippingCost("");
     setExtraCost("");
     setComparison(null);
@@ -159,7 +175,9 @@ export default function ListingDetailDrawer({
         setDecision(result.action.decision);
         setNote(result.action.note);
         setHidden(result.action.hidden);
-        if (result.listing.typical !== null) setResalePrice(defaultResale(result.listing));
+        if (result.listing.resaleBasis || result.listing.typical !== null) {
+          setResalePrice((current) => (current ? current : defaultResale(result.listing)));
+        }
       })
       .catch(async () => {
         // Manual search results do not have stored observations yet, but their triage action can still persist.
@@ -181,6 +199,13 @@ export default function ListingDetailDrawer({
       active = false;
     };
   }, [listing.id, listing.watchId, listing.marketplaceListingKey]);
+
+  // When Scout has no own resale basis or typical yet (e.g. Search results or learning watches),
+  // prefill from the local OLX PC-parts market reference without ever overwriting user input.
+  useEffect(() => {
+    if (resaleTouched || resalePrice !== "" || !marketSuggested) return;
+    setResalePrice(String(marketSuggested.resalePrice));
+  }, [resaleTouched, resalePrice, marketSuggested]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -317,7 +342,7 @@ export default function ListingDetailDrawer({
               ) : (
                 <span>
                   ≈ <strong className={expectedProfit >= 0 ? "result-positive" : "result-negative"}>{expectedProfit >= 0 ? "+" : "−"}{formatPln(Math.abs(Math.round(expectedProfit)))}</strong>
-                  {expectedRoi !== null ? ` (ROI ${expectedRoi.toFixed(0)}%)` : ""} if resold at {formatPln(expectedResale)}{basis && expectedResale === basis.resalePrice ? ` (${basis.label})` : ""} on {sellOn}
+                  {expectedRoi !== null ? ` (ROI ${expectedRoi.toFixed(0)}%)` : ""} if resold at {formatPln(expectedResale)}{resaleSourceNote ? ` (${resaleSourceNote})` : ""} on {sellOn}
                 </span>
               )}
               <button type="button" className="icon-button" aria-expanded={editingEstimate} aria-label="Edit the estimate" title="Edit costs, resale price and channel" onClick={() => setEditingEstimate((open) => !open)}>
@@ -328,8 +353,26 @@ export default function ListingDetailDrawer({
               <div className="calculator-fields">
                 <label className="field-label" title={presetBuyCosts ? `Empty uses the ${currentListing.marketplace} buying-cost preset (${formatPln(presetBuyCosts)}) from the Flips page` : undefined}>Shipping / fees (zł)<input type="number" min="0" step="1" value={shippingCost} onChange={(event) => setShippingCost(event.target.value)} placeholder={String(presetBuyCosts)} /></label>
                 <label className="field-label">Other cost (zł)<input type="number" min="0" step="1" value={extraCost} onChange={(event) => setExtraCost(event.target.value)} placeholder="0" /></label>
-                <label className="field-label">Expected resale (zł)<input type="number" min="0" step="1" value={resalePrice} onChange={(event) => setResalePrice(event.target.value)} placeholder="Add estimate" /></label>
+                <label className="field-label">Expected resale (zł)<input type="number" min="0" step="1" value={resalePrice} onChange={(event) => { setResaleTouched(true); setResalePrice(event.target.value); }} placeholder="Add estimate" /></label>
                 <label className="field-label" title={resaleFee ? `Seller fee ${formatPln(Math.round(resaleFee))}` : "No seller fee"}>Sell on<select value={sellOn} onChange={(event) => setSellOn(event.target.value as FlipChannel)}>{FLIP_CHANNELS.map((channel) => <option key={channel}>{channel}</option>)}</select></label>
+                {marketSuggested ? (
+                  <div className="flip-market-card-actions">
+                    <span className="drawer-muted">OLX PC-parts:</span>
+                    <button type="button" className="outline-button flip-market-chip" onClick={() => { setResaleTouched(true); setResalePrice(String(marketSuggested.resalePrice)); }}>
+                      Est. resale {formatPln(marketSuggested.resalePrice)}
+                    </button>
+                    {marketSuggested.p25Price !== null && marketSuggested.p25Price !== marketSuggested.resalePrice ? (
+                      <button type="button" className="outline-button flip-market-chip" onClick={() => { setResaleTouched(true); setResalePrice(String(marketSuggested.p25Price)); }}>
+                        p25 {formatPln(marketSuggested.p25Price)}
+                      </button>
+                    ) : null}
+                    {marketSuggested.medianPrice !== marketSuggested.resalePrice ? (
+                      <button type="button" className="outline-button flip-market-chip" onClick={() => { setResaleTouched(true); setResalePrice(String(marketSuggested.medianPrice)); }}>
+                        Median {formatPln(marketSuggested.medianPrice)}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
                 <p className="drawer-muted">Cost {formatPln(totalCost)}{resaleFee ? ` · seller fee ${formatPln(Math.round(resaleFee))}` : ""}{expectedMargin !== null ? ` · margin ${expectedMargin.toFixed(0)}%` : ""}. An estimate from asking prices, not sales.</p>
               </div>
             ) : null}
@@ -371,7 +414,7 @@ export default function ListingDetailDrawer({
             )}
           </section>
 
-          <MarketReferencePanel listing={currentListing} />
+          <MarketReferencePanel listing={currentListing} onResolved={setMarketRef} />
 
           {detail.variantGroups?.length && currentListing.watchId ? (
             <section className="drawer-section">

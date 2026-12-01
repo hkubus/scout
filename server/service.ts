@@ -33,7 +33,8 @@ import { summarizeAnalytics, type AnalyticsRow } from './analytics';
 import { FLAGS_VERSION, accessoryFlag, flagsJson, listingFlags, mergeFlags, parseFlagsJson, storedListingFlags, type StoredListingFlagName } from './flags';
 import { PLAIN_VARIANT_RULE_MODEL, lacksQueryModelNumber, plainVariantMatch } from './aiRules';
 import type { ExternalPriceRequest, ExternalPriceSource } from './pcparts/reference';
-import type { AnalyticsAiQuality, AnalyticsData, AnalyticsMarketplaceRow, AnalyticsOverview, AnalyticsTriage, Connector, ConnectorRun, DailyDigestSettings, DashboardData, DealLabel, ExternalPriceResponse, Listing, ListingAction, ListingDecision, ListingDescriptionVerification, ListingDetail, ListingDetailSnapshot, ListingDescriptionVerificationStatus, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketTrackedListing, MarketWatch, MarketWatchTrend, NotificationPriority, NotificationRecord, PriceHistoryPoint, SearchFilters, SearchSourceStatus, SearchTypoVariantStatus, SettingsData, VerificationComparison, VerificationTraceEntry, Watch, WatchAnalytics, WatchAnalyticsPoint, WatchAnalyticsSource, WatchDealCounts, WatchVariantStat, ResaleListingDraft, FlipImport, PriceReference, PriceReferenceFigure, PriceReferenceMatch, SaleBand, Comparables, ComparableListing, CompactListingDetail, DuplicateListing, ListingLiveCheck, ListingNegotiation, Relist, NegotiationFigures, NegotiationOutcome, NegotiationRole, PriceReferenceOutcomes, RecordedOutcome, AgentFlip, AgentFlips, ConversationResult, InboxResult, AgentListingVerification } from '../src/types';
+import { suggestedResaleFromMarket, toPcpartsResaleEvidence } from '../src/pcpartsPricing';
+import type { AnalyticsAiQuality, AnalyticsData, AnalyticsMarketplaceRow, AnalyticsOverview, AnalyticsTriage, Connector, ConnectorRun, DailyDigestSettings, DashboardData, DealLabel, ExternalPriceFigure, ExternalPriceResponse, FlipOpportunity, Listing, ListingAction, ListingDecision, ListingDescriptionVerification, ListingDetail, ListingDetailSnapshot, ListingDescriptionVerificationStatus, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketTrackedListing, MarketWatch, MarketWatchTrend, NotificationPriority, NotificationRecord, PriceHistoryPoint, SearchFilters, SearchSourceStatus, SearchTypoVariantStatus, SettingsData, VerificationComparison, VerificationTraceEntry, Watch, WatchAnalytics, WatchAnalyticsPoint, WatchAnalyticsSource, WatchDealCounts, WatchVariantStat, ResaleListingDraft, FlipImport, PriceReference, PriceReferenceFigure, PriceReferenceMatch, SaleBand, Comparables, ComparableListing, CompactListingDetail, DuplicateListing, ListingLiveCheck, ListingNegotiation, Relist, NegotiationFigures, NegotiationOutcome, NegotiationRole, PriceReferenceOutcomes, RecordedOutcome, AgentFlip, AgentFlips, ConversationResult, InboxResult, AgentListingVerification } from '../src/types';
 import { flipCost, flipNet, listingConditionFromLabel, normalizeFeePresets, suggestedListingPrice, type FeePresets, type ResaleBasis } from '../src/profit';
 import { ResaleContext } from './resale';
 import { vintedFeesNote } from '../src/listingSignals';
@@ -1300,9 +1301,20 @@ export class ScoutService {
     return normalizeFeePresets(parseJson<unknown>(this.getSetting(FEE_PRESETS_KEY), {}));
   }
 
+  /** Synchronous local pcparts lookup when configured; never throws. */
+  private lookupPcpartsSync(request: ExternalPriceRequest): ExternalPriceFigure | null {
+    if (!this.externalPriceSource?.lookupSync) return null;
+    try {
+      return this.externalPriceSource.lookupSync(request).external;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * What the display-only resale basis reads, for one request: fee presets
-   * now, sold flips, watch filters and research bands on first use.
+   * now, sold flips, watch filters, research bands, and (when configured)
+   * local OLX PC-parts market figures on first use.
    */
   private resaleContext() {
     return new ResaleContext(this.feePresets(), {
@@ -1314,6 +1326,9 @@ export class ScoutService {
         const band = this.referenceBand(referenceId);
         return { p25: band.eligibleCount >= MIN_BAND_SAMPLES ? band.p25 : null, samples: band.eligibleCount };
       },
+      pcparts: this.externalPriceSource?.lookupSync
+        ? (query) => toPcpartsResaleEvidence(this.lookupPcpartsSync(query))
+        : undefined,
     });
   }
 
@@ -3178,7 +3193,10 @@ export class ScoutService {
       ? row.watch_id ? `${row.watch_id}:${marketplaceListingKey}` : undefined
       : `${row.watch_id}:${row.watch_listing_id}`;
     const flags = listingRowFlags(row);
-    const estimate = resale.estimate(String(row.marketplace), row.watch_id ?? null, row.variant_key ?? null, price, typical);
+    const estimate = resale.estimate(String(row.marketplace), row.watch_id ?? null, row.variant_key ?? null, price, typical, {
+      listingKey: marketplaceListingKey,
+      title: String(row.title ?? ''),
+    });
     return {
       id: marketplaceListingKey,
       marketplaceListingKey,
@@ -4373,7 +4391,23 @@ export class ScoutService {
             const floor = suggestedListingPrice(flipCost(flip), feePresets[source]);
             if (floor !== null) breakEven[source] = floor;
           }
-          return { ...base(flip), listedOn: flip.listedOn, askingPrices, breakEven };
+          const ext = this.lookupPcpartsSync({ listingKey: flip.listingKey, title: flip.title, price: flipCost(flip) });
+          const suggested = suggestedResaleFromMarket(ext);
+          const marketReference = ext && suggested
+            ? {
+                productKey: ext.productKey,
+                name: ext.name,
+                typicalPrice: ext.typicalPrice,
+                p25: ext.p25,
+                p75: ext.p75,
+                samples: ext.samples,
+                typicalSource: ext.typicalSource,
+                suggestedResale: suggested.resalePrice,
+                suggestedResaleBasis: suggested.basisLabel,
+                asOf: ext.asOf,
+              }
+            : undefined;
+          return { ...base(flip), listedOn: flip.listedOn, askingPrices, breakEven, ...(marketReference ? { marketReference } : {}) };
         }),
       };
     }
@@ -4388,6 +4422,63 @@ export class ScoutService {
       };
     }
     return result;
+  }
+
+  /**
+   * Current visible listings with positive estimated flip profit (backed by
+   * Scout's own basis or the local OLX PC-parts market fallback), excluding
+   * passed/rejected rows and items already in open inventory.
+   */
+  flipOpportunities(limit = 12): FlipOpportunity[] {
+    const capped = Math.max(1, Math.min(30, Math.floor(limit)));
+    const openKeys = new Set(
+      (this.stmt('SELECT listing_key FROM flips WHERE sold_on IS NULL AND listing_key IS NOT NULL').all() as Array<{ listing_key: string }>)
+        .map((row) => String(row.listing_key)),
+    );
+    const page = this.listingsPage({
+      visibility: 'visible',
+      aiFiltered: 'exclude',
+      excludePassed: true,
+      excludeRejected: true,
+      sort: 'deal',
+      page: 1,
+      pageSize: 120,
+    });
+    const candidates = page.listings
+      .filter((listing) => {
+        const key = listing.marketplaceListingKey ?? listing.id;
+        if (openKeys.has(key)) return false;
+        return typeof listing.estimatedNet === 'number' && listing.estimatedNet > 0 && listing.resaleBasis !== null && listing.resaleBasis !== undefined;
+      })
+      .sort((a, b) => (b.estimatedNet ?? 0) - (a.estimatedNet ?? 0) || b.dealStrength - a.dealStrength || b.observedAt.localeCompare(a.observedAt))
+      .slice(0, capped);
+
+    return candidates.map((listing): FlipOpportunity => {
+      const listingKey = listing.marketplaceListingKey ?? listing.id;
+      const basis = listing.resaleBasis!;
+      const estimatedNet = listing.estimatedNet!;
+      const marketReference = this.lookupPcpartsSync({ listingKey, title: listing.title, price: listing.price });
+      return {
+        id: listing.associationId ?? listing.id,
+        listingKey,
+        watchId: listing.watchId ?? null,
+        watch: listing.watch,
+        title: listing.title,
+        marketplace: listing.marketplace,
+        price: listing.price,
+        typical: listing.typical,
+        dealStrength: listing.dealStrength,
+        dealLabel: listing.dealLabel,
+        url: listing.url,
+        image: listing.image,
+        observed: listing.observed,
+        observedAt: listing.observedAt,
+        estimatedNet,
+        resaleBasis: basis,
+        marginPercent: basis.resalePrice > 0 ? Math.round((estimatedNet / basis.resalePrice) * 100) : null,
+        marketReference,
+      };
+    });
   }
 
   /**
@@ -5464,11 +5555,14 @@ export class ScoutService {
     // Formats and side tables are built per call, so one entry serves the
     // full and compact formats alike. A refresh skips it, but still joins an
     // identical search already running: that one is fresh too.
+    const marketReferencePromise: Promise<ExternalPriceFigure | null> = this.externalPriceSource
+      ? this.externalPrice({ title: input.query }, options.signal).then((res) => res.external).catch(() => null)
+      : Promise.resolve(null);
     const cached = input.refresh ? undefined : this.searchCache.get(key);
     if (cached) {
       const parts = structuredClone(cached.value);
       for (const part of parts) progress(part);
-      return this.manualSearchResponse(input, parts, scoring, typoPairs, details, new Date(cached.storedAt).toISOString());
+      return this.manualSearchResponse(input, parts, scoring, typoPairs, details, new Date(cached.storedAt).toISOString(), await marketReferencePromise);
     }
     let parts: ManualSearchPart[];
     try {
@@ -5498,7 +5592,7 @@ export class ScoutService {
       if (error instanceof SearchStoppedError) throw new ServiceError(error.message, 499);
       throw error;
     }
-    return this.manualSearchResponse(input, parts, scoring, typoPairs, details, null);
+    return this.manualSearchResponse(input, parts, scoring, typoPairs, details, null, await marketReferencePromise);
   }
 
   private manualSearchResponse(
@@ -5508,6 +5602,7 @@ export class ScoutService {
     typoPairs: TypoVariant[],
     details: ManualSearchDetails | undefined,
     cachedAt: string | null,
+    marketReference: ExternalPriceFigure | null = null,
   ): ManualSearchResponse {
     if (details) {
       for (const part of parts) {
@@ -5524,6 +5619,8 @@ export class ScoutService {
       ...(input.typoVariants ? { typoVariants: typoPairs.map((variant) => variant.query) } : {}),
       // Only on a cache hit, so a fresh response keeps its old shape.
       ...(cachedAt ? { fromCache: true as const, cachedAt } : {}),
+      // Only when local pcparts is configured and matches the query.
+      ...(marketReference ? { marketReference } : {}),
     };
   }
 
@@ -7910,7 +8007,10 @@ export class ScoutService {
     // minimum saving applies to deal alerts only.
     const targetPrice = listingHitsTarget(row, listing.price) ? watchPlnFromRow(row.target_price_pln) : null;
     const candidate = (typical: number | null, discountPercent: number | null, confidence: number, dealStrength: number | null): DealNotificationCandidate => {
-      const estimate = this.resaleContext().estimate(listing.marketplace, String(row.id), variantKey, listing.price, typical);
+      const estimate = this.resaleContext().estimate(listing.marketplace, String(row.id), variantKey, listing.price, typical, {
+        listingKey: `${listing.marketplace}:${listing.listingId}`,
+        title: listing.title,
+      });
       return {
         watchId: String(row.id),
         listing,

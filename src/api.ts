@@ -1,4 +1,4 @@
-import type { AnalyticsData, ConnectorRun, DashboardData, ListingAction, ListingDetail, ListingDecision, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketWatch, MarketWatchInput, MarketWatchTrend, Marketplace, MarketplaceSessionCheck, FeePresets, Flip, FlipImport, FlipListing, FlipPhoto, ListingChannel, ListingCondition, ConnectedApp, FlipsData, NotificationPriority, NotificationRecord, OlxCategoryOption, PriceHistoryPoint, ResaleListingDraft, SearchFilters, SettingsData, VariantSuggestions, VerificationComparison, Watch, WatchAnalytics, Connector } from './types';
+import type { AnalyticsData, ConnectorRun, DashboardData, ListingAction, ListingDetail, ListingDecision, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketWatch, MarketWatchInput, MarketWatchTrend, Marketplace, MarketplaceSessionCheck, FeePresets, Flip, FlipImport, FlipListing, FlipOpportunity, FlipPhoto, ListingChannel, ListingCondition, ConnectedApp, FlipsData, NotificationPriority, NotificationRecord, OlxCategoryOption, PriceHistoryPoint, ResaleListingDraft, SearchFilters, SettingsData, VariantSuggestions, VerificationComparison, Watch, WatchAnalytics, Connector } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -159,6 +159,7 @@ export const api = {
   updateWatch: (id: string, patch: Partial<Pick<Watch, 'name' | 'query' | 'terms' | 'excluded' | 'sources' | 'condition' | 'interval' | 'sourceIntervals' | 'exactUrls' | 'sensitivity' | 'shippingOnly' | 'aiRelevance' | 'typoVariants' | 'variantGroups' | 'variantGroupsAuto' | 'referenceMarketWatchId' | 'minPrice' | 'maxPrice' | 'olxCategory' | 'sellerType' | 'ignorePromoted' | 'targetPrice' | 'minSaving' | 'verificationChecks' | 'enabled'>> & { archived?: boolean }) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('PATCH', patch)),
   suggestVariantGroups: (id: string) => request<VariantSuggestions>(`/api/watches/${encodeURIComponent(id)}/variant-suggestions`, json('POST', {})),
   flips: (signal?: AbortSignal) => request<FlipsData>('/api/flips', { signal }),
+  flipOpportunities: (limit = 12, signal?: AbortSignal) => request<{ opportunities: FlipOpportunity[] }>(`/api/flips/opportunities?limit=${limit}`, { signal }),
   createFlip: (flip: Pick<Flip, 'title' | 'buyChannel' | 'boughtOn' | 'buyPrice'> & Partial<Pick<Flip, 'listingKey' | 'watchId' | 'buyCosts' | 'listedOn' | 'note'>>) => request<{ flip: Flip }>('/api/flips', json('POST', flip)),
   updateFlip: (id: number, patch: Partial<Omit<Flip, 'id' | 'createdAt' | 'updatedAt'>>) => request<{ flip: Flip }>(`/api/flips/${id}`, json('PATCH', patch)),
   deleteFlip: (id: number) => request<{ ok: true }>(`/api/flips/${id}`, json('DELETE')),

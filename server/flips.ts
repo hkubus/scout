@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import {
   DEFAULT_FEE_PRESETS, FLIP_CHANNELS, LISTING_CHANNELS, LISTING_CHANNEL_STATUSES, LISTING_CONDITIONS, NO_DELIVERY, PARCEL_SIZES,
-  isFlipChannel, isListingChannel, listingPrice, normalizeFeePresets, readyToListGaps, readyToListMessage, saleFee,
+  flipCost, isFlipChannel, isListingChannel, listingPrice, normalizeFeePresets, readyToListGaps, readyToListMessage, saleFee,
   type FeePresets, type FlipChannel, type FlipDelivery, type FlipListing, type FlipListingChannel, type ListingChannel, type ListingChannelStatus, type ListingCondition, type ParcelSize,
 } from '../src/profit';
 import sharp from 'sharp';
 import type { Flip, FlipPhoto, FlipsData } from '../src/types';
+import type { ExternalPriceSource } from './pcparts/reference';
 import { FEE_PRESETS_KEY, ServiceError } from './service';
 
 /** More than any of the three marketplaces takes per listing. */
@@ -574,4 +575,27 @@ export class FlipStore {
     if (!result.changes) throw new ServiceError('Flip not found', 404);
     this.onChange({ id, deleted: true });
   }
+}
+
+/**
+ * Attach read-only OLX PC-parts market references to open flips when a local
+ * pcparts source is configured. Never mutates stored rows or user prices, and
+ * gracefully no-ops when pcparts is absent or a flip does not match a PC part.
+ */
+export function enrichFlipsWithMarketReference(data: FlipsData, externalPrice: ExternalPriceSource | null): FlipsData {
+  if (!externalPrice?.lookupSync || !data.flips.length) return data;
+  const flips = data.flips.map((flip) => {
+    if (flip.soldOn) return flip;
+    try {
+      const { external } = externalPrice.lookupSync!({
+        listingKey: flip.listingKey,
+        title: flip.title,
+        price: flipCost(flip),
+      });
+      return external ? { ...flip, marketReference: external } : flip;
+    } catch {
+      return flip;
+    }
+  });
+  return { ...data, flips };
 }

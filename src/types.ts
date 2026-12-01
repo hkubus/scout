@@ -888,6 +888,8 @@ export interface ManualSearchResponse {
   fromCache?: true;
   /** With fromCache: when the search that produced the result finished. */
   cachedAt?: string;
+  /** Local OLX PC-parts market reference matched to the search query, when pcparts is configured and matches. */
+  marketReference?: ExternalPriceFigure | null;
 }
 
 /** Probable-sale estimate band — never a confirmed/completed-sale price. */
@@ -1168,6 +1170,32 @@ export interface Flip {
    * when a channel's status is recorded. Null until the draft is first saved.
    */
   listingRevisedAt: string | null;
+  /** Local OLX PC-parts market reference matched to this flip, when pcparts is configured and matches. Read-only, never stored. */
+  marketReference?: ExternalPriceFigure | null;
+}
+
+/** A candidate flip opportunity surfaced on the Flips page, backed by Scout's own basis or OLX PC-parts market data. */
+export interface FlipOpportunity {
+  id: string;
+  listingKey: string;
+  watchId: string | null;
+  watch: string;
+  title: string;
+  marketplace: Marketplace;
+  price: number;
+  typical: number | null;
+  dealStrength: number;
+  dealLabel: DealLabel;
+  url: string;
+  image: string;
+  observed: string;
+  observedAt: string;
+  estimatedNet: number;
+  resaleBasis: ResaleBasis;
+  /** Net profit as a percentage of estimated resale price, rounded to whole percent. */
+  marginPercent: number | null;
+  /** Local OLX PC-parts market reference when matched; null otherwise. */
+  marketReference: ExternalPriceFigure | null;
 }
 
 export interface FlipPhoto {
@@ -1214,6 +1242,19 @@ export interface AgentOpenFlip extends AgentFlip {
   askingPrices: Partial<Record<Marketplace, number>>;
   /** The sale price on each marketplace that just covers the cost after its fee preset, before shipping the seller pays. */
   breakEven: Partial<Record<Marketplace, number>>;
+  /** Local OLX PC-parts market reference, when pcparts is configured and matches; read-only, never overrides askingPrices. */
+  marketReference?: {
+    productKey: string | null;
+    name: string;
+    typicalPrice: number | null;
+    p25: number | null;
+    p75: number | null;
+    samples: number;
+    typicalSource: 'probable-sale-band' | 'research-asking';
+    suggestedResale: number;
+    suggestedResaleBasis: string;
+    asOf: string | null;
+  };
 }
 
 export interface AgentSoldFlip extends AgentFlip {

@@ -132,7 +132,8 @@ const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden 
 /** Estimated net at the resale basis; an estimate, so it stays muted when unknown. */
 function NetCell({ listing }: { listing: Listing }) {
   const net = listing.estimatedNet ?? null;
-  if (net === null || listing.typical === null) return <span className="net-cell net-cell--empty" role="cell">—</span>;
+  if (net === null || (listing.typical === null && !listing.resaleBasis)) return <span className="net-cell net-cell--empty" role="cell">—</span>;
+  const fromPcparts = listing.resaleBasis?.source === "pcparts-market";
   return (
     <span
       className={`net-cell ${net >= 0 ? "result-positive" : "result-negative"}`}
@@ -141,7 +142,7 @@ function NetCell({ listing }: { listing: Listing }) {
         ? `If resold at ${formatPln(listing.resaleBasis.resalePrice)} (${listing.resaleBasis.label}) on ${listing.marketplace}, after ${formatPln(listing.resaleBasis.buyCosts)} buying costs and its seller fee. An estimate, not a sale.`
         : `If resold at the typical ${formatPln(listing.typical)} on ${listing.marketplace}, after its seller fee. An estimate from asking prices, not sales.`}
     >
-      {net >= 0 ? "+" : "−"}{Math.abs(net).toLocaleString("pl-PL")} zł
+      {net >= 0 ? "+" : "−"}{Math.abs(net).toLocaleString("pl-PL")} zł{fromPcparts ? <sup>*</sup> : null}
     </span>
   );
 }

@@ -1,15 +1,16 @@
 import { memo, useEffect, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, Bell, Check, ExternalLink, ListFilter, LoaderCircle, Search, SlidersHorizontal } from "lucide-react";
+import { AlertTriangle, BarChart3, Bell, Check, ExternalLink, ListFilter, LoaderCircle, Search, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
 import { marketplaceColors } from "./data";
 import { subscribe } from "./events";
 import { listingRowKey, reuseUnchangedListings, sameListingFields } from "./listingRows";
+import { comparePriceToMarket, marketCaveats, suggestedResaleFromMarket } from "./pcpartsPricing";
 import type { WatchPreset } from "./presets";
 import { OlxCategoryPicker } from "./OlxCategoryPicker";
 import { listingAge } from "./listingSignals";
 import { discountDisplay, formatPln, ListingThumbnail, PageHeader } from "./ui";
 import { VerificationChecksEditor, cleanVerificationChecks } from "./VerificationChecksEditor";
-import type { Listing, Marketplace, OlxCategory, SearchFilters, SearchScoredAgainst, SearchSourceStatus, VerificationCheck } from "./types";
+import type { ExternalPriceFigure, Listing, Marketplace, OlxCategory, SearchFilters, SearchScoredAgainst, SearchSourceStatus, VerificationCheck } from "./types";
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";
@@ -58,6 +59,8 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
   const [listings, setListings] = useState<Listing[]>([]);
   // The watch whose typical priced the results ("auto" match), if any.
   const [scoredAgainst, setScoredAgainst] = useState<SearchScoredAgainst | null>(null);
+  // Local OLX PC-parts market reference for the searched query, when pcparts matches.
+  const [marketReference, setMarketReference] = useState<ExternalPriceFigure | null>(null);
   const [sourceStatuses, setSourceStatuses] = useState<SearchSourceStatus[]>(
     [],
   );
@@ -146,10 +149,20 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
     setSearched(true);
     setListings([]);
     setScoredAgainst(null);
+    setMarketReference(null);
     setSearchedChecks(cleanVerificationChecks(verificationChecks));
     setPage(1);
     setExhausted(false);
     setSourceStatuses(sources.map((source): SearchSourceStatus => ({ source, status: "searching", count: 0, pendingShipping: 0, durationMs: 0, message: "Searching…" })));
+    // Resolve local OLX PC-parts market data in parallel so the banner appears while marketplaces stream.
+    void api
+      .externalPrice({ q: query.trim() }, controller.signal)
+      .then((res) => {
+        if (sequence === searchSequence.current && !controller.signal.aborted) {
+          setMarketReference(res.configured ? res.external : null);
+        }
+      })
+      .catch(() => {});
     try {
       const result = await api.search({ ...buildFilters(1), searchId, ...(ignoreBackoff ? { ignoreBackoff } : {}) }, controller.signal);
       if (sequence !== searchSequence.current || controller.signal.aborted) return;
@@ -157,6 +170,7 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
       setListings((current) => reuseUnchangedListings(current, result.listings));
       setSourceStatuses(result.sources);
       setScoredAgainst(result.scoredAgainst ?? null);
+      if (result.marketReference !== undefined) setMarketReference(result.marketReference ?? null);
       setExhausted(result.listings.length === 0);
     } catch (searchError) {
       if (sequence !== searchSequence.current || controller.signal.aborted) return;
@@ -393,13 +407,14 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
             </div>
           ) : null}
         </div>
+        {marketReference ? <SearchMarketReferenceBanner reference={marketReference} /> : null}
         {scoredAgainst && visibleListings.length ? (
           <p className="search-scored-note">
             Compared with the typical asking price your “{scoredAgainst.name}” watch has learned, scored the way its scans score listings.
           </p>
         ) : null}
         {visibleListings.length ? (
-          <SearchResultsTable listings={visibleListings} onSelect={onSelectListing} />
+          <SearchResultsTable listings={visibleListings} marketReference={marketReference} onSelect={onSelectListing} />
         ) : loading ? (
           <div className="table-loading">
             <LoaderCircle size={20} className="spin" />
@@ -425,8 +440,64 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
   );
 });
 
+function SearchMarketReferenceBanner({ reference }: { reference: ExternalPriceFigure }) {
+  if (reference.typicalPrice === null) return null;
+  const suggested = suggestedResaleFromMarket(reference);
+  const asOfDay = reference.asOf ? reference.asOf.slice(0, 10) : null;
+  const medianLabel = reference.typicalSource === "probable-sale-band" ? "Probable-sale median" : "Median asking";
+  const sampleLabel = reference.typicalSource === "probable-sale-band"
+    ? `${reference.samples} probable ${reference.samples === 1 ? "sale" : "sales"}`
+    : `${reference.samples} ${reference.samples === 1 ? "listing" : "listings"}`;
+  const caveats = marketCaveats(reference.flags.filter((flag) => flag !== "category_unknown"));
+
+  return (
+    <aside className="search-market-banner" aria-label="OLX PC-parts market reference">
+      <div className="search-market-banner-head">
+        <div className="search-market-banner-title">
+          <BarChart3 size={15} aria-hidden="true" />
+          <span className="search-market-badge">OLX PC-parts</span>
+          <strong>{reference.name}</strong>
+          {asOfDay ? <small>as of {asOfDay}</small> : null}
+        </div>
+        {reference.url ? (
+          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="panel-link">
+            PC parts view <ExternalLink size={12} />
+          </a>
+        ) : null}
+      </div>
+      <div className="search-market-banner-stats">
+        <span>{medianLabel} <strong>{formatPln(reference.typicalPrice)}</strong></span>
+        {reference.p25 !== null && reference.p75 !== null ? (
+          <span>p25–p75 <strong>{reference.p25.toLocaleString("pl-PL")}–{formatPln(reference.p75)}</strong></span>
+        ) : null}
+        <span>{sampleLabel}{!reference.ready ? " (building)" : ""}</span>
+        {suggested ? (
+          <span title={suggested.basisLabel}>Est. resale <strong>~{formatPln(suggested.resalePrice)}</strong></span>
+        ) : null}
+      </div>
+      {caveats.length ? (
+        <div className="external-caveats">
+          {caveats.map((caveat) => (
+            <span key={caveat.text} className={`external-caveat${caveat.warn ? " external-caveat--warn" : ""}`}>
+              {caveat.text}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </aside>
+  );
+}
+
 // Memoized: typing in the search form re-renders SearchPage, but not the results.
-const SearchResultsTable = memo(function SearchResultsTable({ listings, onSelect }: { listings: Listing[]; onSelect: (listing: Listing) => void }) {
+const SearchResultsTable = memo(function SearchResultsTable({
+  listings,
+  marketReference,
+  onSelect,
+}: {
+  listings: Listing[];
+  marketReference: ExternalPriceFigure | null;
+  onSelect: (listing: Listing) => void;
+}) {
   return (
     <div className="search-table-wrap" role="table" aria-label="Manual search results">
       <div className="search-table search-table--head" role="row">
@@ -438,16 +509,16 @@ const SearchResultsTable = memo(function SearchResultsTable({ listings, onSelect
         <span role="columnheader" />
       </div>
       {listings.map((listing) => (
-        <SearchResultRow key={listingRowKey(listing)} listing={listing} onSelect={onSelect} />
+        <SearchResultRow key={listingRowKey(listing)} listing={listing} marketReference={marketReference} onSelect={onSelect} />
       ))}
     </div>
   );
 });
 
-type SearchResultRowProps = { listing: Listing; onSelect: (listing: Listing) => void };
+type SearchResultRowProps = { listing: Listing; marketReference: ExternalPriceFigure | null; onSelect: (listing: Listing) => void };
 
 // Streamed batches and "Load more" keep existing objects (mergeListings), so only new or changed rows render.
-const SearchResultRow = memo(function SearchResultRow({ listing, onSelect }: SearchResultRowProps) {
+const SearchResultRow = memo(function SearchResultRow({ listing, marketReference, onSelect }: SearchResultRowProps) {
   return (
     <div className="search-table search-result-row" role="row">
       <button
@@ -472,6 +543,7 @@ const SearchResultRow = memo(function SearchResultRow({ listing, onSelect }: Sea
       <div className="price-cell search-price-cell" role="cell">
         <strong>{formatPln(listing.price)}</strong>
         <SearchDeal listing={listing} />
+        <SearchMarketDelta listing={listing} marketReference={marketReference} />
         <PriceNegotiability listing={listing} />
       </div>
       <span
@@ -501,7 +573,9 @@ const SearchResultRow = memo(function SearchResultRow({ listing, onSelect }: Sea
     </div>
   );
 }, (previous: SearchResultRowProps, next: SearchResultRowProps) =>
-  previous.onSelect === next.onSelect && sameListingFields(previous.listing, next.listing));
+  previous.onSelect === next.onSelect
+  && previous.marketReference === next.marketReference
+  && sameListingFields(previous.listing, next.listing));
 
 function SignalChips({ listing }: { listing: Listing }) {
   const age = listingAge(listing);
@@ -526,6 +600,20 @@ function SearchDeal({ listing }: { listing: Listing }) {
   return (
     <span className="search-deal" title={title}>
       <strong className={`discount-cell discount-cell--${discount.tone}`}>{discount.text}</strong> vs typical{deal.basis === "reference-band" ? <sup>*</sup> : null}
+    </span>
+  );
+}
+
+/** Per-listing comparison against the query's matched OLX PC-parts market median. */
+function SearchMarketDelta({ listing, marketReference }: { listing: Listing; marketReference: ExternalPriceFigure | null }) {
+  const delta = comparePriceToMarket(listing.price, marketReference);
+  if (!delta || !marketReference || marketReference.typicalPrice === null) return null;
+  const toneClass = delta.tone === "strong" ? "discount-cell--4" : delta.tone === "below" ? "discount-cell--low" : "discount-cell--none";
+  const diffText = `${delta.diffPln > 0 ? "+" : delta.diffPln < 0 ? "−" : ""}${Math.abs(delta.diffPln).toLocaleString("pl-PL")} zł`;
+  const title = `${marketReference.name} · ${diffText} (${delta.positionLabel}) vs OLX PC-parts ${marketReference.basis} median ${formatPln(marketReference.typicalPrice)} (${marketReference.samples} samples).`;
+  return (
+    <span className="search-deal search-market-delta" title={title}>
+      <strong className={`discount-cell ${toneClass}`}>{delta.percentText}</strong> vs OLX market
     </span>
   );
 }

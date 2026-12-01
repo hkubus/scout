@@ -360,6 +360,8 @@ export interface ExternalPriceLookupResult {
 
 export interface ExternalPriceSource {
   lookup(request: ExternalPriceRequest, signal?: AbortSignal): Promise<ExternalPriceLookupResult>;
+  /** Optional synchronous lookup for local SQLite sources (used by resale/flips enrichment). */
+  lookupSync?(request: ExternalPriceRequest): ExternalPriceLookupResult;
   status(): ExternalPriceSettings;
   close?(): void;
 }
@@ -437,11 +439,15 @@ export class LocalPcpartsSource implements ExternalPriceSource {
   }
 
   async lookup(request: ExternalPriceRequest): Promise<ExternalPriceLookupResult> {
+    return this.lookupSync(request);
+  }
+
+  lookupSync(request: ExternalPriceRequest): ExternalPriceLookupResult {
     if (!this.db || !this.fresh) {
       return { external: null, note: this.lastError ?? "pcparts database unavailable" };
     }
     try {
-      const result = this.lookupSync(request);
+      const result = this.lookupInternal(request);
       this.lastOkAt = new Date(this.now()).toISOString();
       this.lastError = null;
       return result;
@@ -452,7 +458,7 @@ export class LocalPcpartsSource implements ExternalPriceSource {
     }
   }
 
-  private lookupSync(request: ExternalPriceRequest): ExternalPriceLookupResult {
+  private lookupInternal(request: ExternalPriceRequest): ExternalPriceLookupResult {
     const db = this.db!;
     const fresh = this.fresh!;
     const snap = fresh.snapshot();

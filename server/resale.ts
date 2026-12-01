@@ -4,7 +4,7 @@
  * resale basis (src/profit.ts); flip prices never reach baselines, bands or
  * alerts.
  */
-import { OWN_SALES_WINDOW_DAYS, estimateResaleNet, isFlipChannel, type FeePresets, type ResaleEvidence } from '../src/profit';
+import { OWN_SALES_WINDOW_DAYS, estimateResaleNet, isFlipChannel, type FeePresets, type PcpartsResaleEvidence, type ResaleEvidence } from '../src/profit';
 import { excludedTermMatches, normalizeFilterText, parseIncludedExcluded, termMatches } from './text';
 import { OTHER_VARIANT_KEY, assignVariant, type VariantGroup } from './variants';
 
@@ -70,6 +70,7 @@ export interface ResaleWatchRow extends ResaleWatch {
 export class ResaleContext {
   private readonly sales = new Map<string, number[]>();
   private readonly bands = new Map<string, { p25: number | null; samples: number }>();
+  private readonly pcpartsCache = new Map<string, PcpartsResaleEvidence | null>();
   private watches: Map<string, ResaleWatchRow> | null = null;
   private flips: readonly SoldFlip[] | null = null;
 
@@ -79,6 +80,7 @@ export class ResaleContext {
       flips: () => SoldFlip[];
       watches: () => ResaleWatchRow[];
       band: (referenceId: string) => { p25: number | null; samples: number };
+      pcparts?: (query: { listingKey?: string | null; title?: string | null }) => PcpartsResaleEvidence | null;
     },
     private readonly now = Date.now(),
   ) {}
@@ -103,9 +105,38 @@ export class ResaleContext {
     return { ownSales, bandP25: band?.p25 ?? null, bandSamples: band?.samples };
   }
 
+  private pcpartsFor(listing?: { listingKey?: string | null; title?: string | null }): PcpartsResaleEvidence | null {
+    if (!this.load.pcparts || !listing) return null;
+    const key = listing.listingKey?.toUpperCase().startsWith('OLX:') ? listing.listingKey.trim() : null;
+    const title = listing.title?.trim() || null;
+    if (!key && !title) return null;
+    const cacheKey = key ? `key:${key}` : `title:${title!.toLowerCase()}`;
+    if (this.pcpartsCache.has(cacheKey)) return this.pcpartsCache.get(cacheKey) ?? null;
+    let resolved: PcpartsResaleEvidence | null = null;
+    try {
+      resolved = this.load.pcparts({ listingKey: key, title }) ?? null;
+    } catch {
+      resolved = null;
+    }
+    this.pcpartsCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
   /** Estimated net and its basis for buying a listing at `price` and reselling it on the same marketplace. */
-  estimate(marketplace: string, watchId: string | null, variantKey: string | null, price: number, typical: number | null) {
-    if (!isFlipChannel(marketplace) || typical === null) return null;
-    return estimateResaleNet(price, typical, this.presets[marketplace], this.evidence(watchId, variantKey));
+  estimate(
+    marketplace: string,
+    watchId: string | null,
+    variantKey: string | null,
+    price: number,
+    typical: number | null,
+    listing?: { listingKey?: string | null; title?: string | null },
+  ) {
+    if (!isFlipChannel(marketplace)) return null;
+    const ev = this.evidence(watchId, variantKey);
+    const hasOwnOrBand = Boolean(ev.ownSales?.length) || Boolean(ev.bandP25 && ev.bandP25 > 0);
+    // Only touch local pcparts when Scout's own sales/research band aren't already winning.
+    const pcparts = !hasOwnOrBand ? this.pcpartsFor(listing) : null;
+    if (typical === null && !pcparts) return null;
+    return estimateResaleNet(price, typical, this.presets[marketplace], pcparts ? { ...ev, pcparts } : ev);
   }
 }

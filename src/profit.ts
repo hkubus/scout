@@ -172,10 +172,11 @@ export const OWN_SALES_WINDOW_DAYS = 120;
 /**
  * Where an estimated resale price comes from, best first: the operator's own
  * recent sales of the same model, the probable-sale band's lower quartile
- * of a linked research series, or the typical asking price less the usual
- * asking-to-exit gap.
+ * of a linked research series, local OLX PC-parts market data (probable-sale
+ * band, or asking-price fallback when Scout's own typical is still learning),
+ * or the typical asking price less the usual asking-to-exit gap.
  */
-export type ResaleBasisSource = "own-sales" | "sale-band" | "typical-haircut";
+export type ResaleBasisSource = "own-sales" | "sale-band" | "typical-haircut" | "pcparts-market";
 
 export interface ResaleBasis {
   source: ResaleBasisSource;
@@ -185,8 +186,17 @@ export interface ResaleBasis {
   samples: number | null;
   /** Buying costs assumed on top of the asking price, in whole złoty. */
   buyCosts: number;
-  /** Plain words for the source: "your 2 recent sales", "probable-sale p25", "88% of typical". */
+  /** Plain words for the source: "your 2 recent sales", "probable-sale p25", "88% of typical", "OLX PC-parts probable-sale p25". */
   label: string;
+}
+
+export interface PcpartsResaleEvidence {
+  /** Median price from the local OLX PC-parts database. */
+  typicalPrice: number;
+  /** Lower quartile of the active band, when available. */
+  p25: number | null;
+  samples: number;
+  typicalSource: "probable-sale-band" | "research-asking";
 }
 
 export interface ResaleEvidence {
@@ -195,6 +205,8 @@ export interface ResaleEvidence {
   /** Lower quartile of a linked research series' probable-sale band, once the band has enough samples. */
   bandP25?: number | null;
   bandSamples?: number;
+  /** Local OLX PC-parts market reference figure, used when Scout's own observations are sparse or missing. */
+  pcparts?: PcpartsResaleEvidence | null;
 }
 
 const medianOf = (values: readonly number[]) => {
@@ -203,13 +215,39 @@ const medianOf = (values: readonly number[]) => {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
+function pcpartsBasis(pcparts: PcpartsResaleEvidence | null | undefined, cap: number | null): Omit<ResaleBasis, "buyCosts"> | null {
+  if (!pcparts || !Number.isFinite(pcparts.typicalPrice) || pcparts.typicalPrice <= 0) return null;
+  if (pcparts.typicalSource === "probable-sale-band") {
+    const hasP25 = pcparts.p25 !== null && Number.isFinite(pcparts.p25) && pcparts.p25 > 0;
+    const raw = hasP25 ? pcparts.p25! : pcparts.typicalPrice;
+    const resalePrice = Math.round(cap !== null ? Math.min(cap, raw) : raw);
+    return {
+      source: "pcparts-market",
+      resalePrice,
+      samples: pcparts.samples,
+      label: hasP25 ? "OLX PC-parts probable-sale p25" : "OLX PC-parts probable-sale",
+    };
+  }
+  const raw = pcparts.typicalPrice * TYPICAL_RESALE_SHARE;
+  const resalePrice = Math.round(cap !== null ? Math.min(cap, raw) : raw);
+  return {
+    source: "pcparts-market",
+    resalePrice,
+    samples: pcparts.samples,
+    label: `${Math.round(TYPICAL_RESALE_SHARE * 100)}% of OLX PC-parts median`,
+  };
+}
+
 /**
- * The resale price an estimate should assume, or null without a typical.
- * Never above the typical asking price: a lucky sale or a thin band should
- * not promise more than the market asks.
+ * The resale price an estimate should assume, or null without a typical or
+ * pcparts fallback. Never above the watch's typical asking price when one is
+ * known: a lucky sale or a thin band should not promise more than the market asks.
  */
 export function resaleBasis(typical: number | null | undefined, evidence: ResaleEvidence = {}): Omit<ResaleBasis, "buyCosts"> | null {
-  if (typical === null || typical === undefined || !Number.isFinite(typical) || typical <= 0) return null;
+  const hasTypical = typical !== null && typical !== undefined && Number.isFinite(typical) && typical > 0;
+  if (!hasTypical) {
+    return pcpartsBasis(evidence.pcparts, null);
+  }
   const sales = (evidence.ownSales ?? []).filter((price) => Number.isFinite(price) && price > 0);
   if (sales.length) {
     const count = sales.length;
@@ -218,6 +256,10 @@ export function resaleBasis(typical: number | null | undefined, evidence: Resale
   const p25 = evidence.bandP25;
   if (p25 !== null && p25 !== undefined && Number.isFinite(p25) && p25 > 0) {
     return { source: "sale-band", resalePrice: Math.round(Math.min(typical, p25)), samples: evidence.bandSamples ?? null, label: "probable-sale p25" };
+  }
+  if (evidence.pcparts?.typicalSource === "probable-sale-band") {
+    const fromPcparts = pcpartsBasis(evidence.pcparts, typical);
+    if (fromPcparts) return fromPcparts;
   }
   return { source: "typical-haircut", resalePrice: Math.round(typical * TYPICAL_RESALE_SHARE), samples: null, label: `${Math.round(TYPICAL_RESALE_SHARE * 100)}% of typical` };
 }

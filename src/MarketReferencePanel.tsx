@@ -1,17 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import type { ExternalPriceResponse, Listing } from "./types";
+import { marketCaveats } from "./pcpartsPricing";
+import type { ExternalPriceFigure, ExternalPriceResponse, Listing } from "./types";
 import { formatPln } from "./ui";
-
-const CAVEAT_LABELS: Record<string, { text: string; warn?: boolean }> = {
-  stale: { text: "may be out of date", warn: true },
-  probable_sales_learning: { text: "asking prices only; probable sales still being collected" },
-  probable_sales_partial_window: { text: "probable-sale window still building" },
-  lot_priced: { text: "priced per kit" },
-  provisional_key: { text: "provisional key" },
-  not_counted_listing: { text: "this listing is excluded from bands" },
-  category_unknown: { text: "matched by title" },
-};
 
 export function MarketReferenceView({
   response,
@@ -46,13 +37,13 @@ export function MarketReferenceView({
   }
 
   const asOfDay = ext.asOf ? ext.asOf.slice(0, 10) : null;
+  const medianHeading =
+    ext.typicalSource === "probable-sale-band" ? "Probable-sale median" : "Median asking";
   const basisText =
     ext.typicalSource === "probable-sale-band"
       ? "probable-sale band (last asking prices of listings that disappeared)"
       : "asking prices of active listings";
-  const caveats = ext.flags
-    .map((f) => CAVEAT_LABELS[f])
-    .filter((v): v is { text: string; warn?: boolean } => Boolean(v));
+  const caveats = marketCaveats(ext.flags);
 
   return (
     <section className="drawer-section" aria-label="OLX market reference">
@@ -61,7 +52,7 @@ export function MarketReferenceView({
         {asOfDay ? <span className="drawer-muted">as of {asOfDay}</span> : null}
       </div>
       <p className="drawer-section-copy">
-        <strong>Median asking {ext.typicalPrice != null ? formatPln(ext.typicalPrice) : "—"}</strong>
+        <strong>{medianHeading} {ext.typicalPrice != null ? formatPln(ext.typicalPrice) : "—"}</strong>
         {ext.p25 != null && ext.p75 != null
           ? ` · middle half ${ext.p25.toLocaleString("pl-PL")}–${formatPln(ext.p75)}`
           : ""}
@@ -103,7 +94,13 @@ export function MarketReferenceView({
   );
 }
 
-export default function MarketReferencePanel({ listing }: { listing: Listing }) {
+export default function MarketReferencePanel({
+  listing,
+  onResolved,
+}: {
+  listing: Listing;
+  onResolved?: (figure: ExternalPriceFigure | null) => void;
+}) {
   const [response, setResponse] = useState<ExternalPriceResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const key = listing.marketplaceListingKey ?? listing.id;
@@ -122,10 +119,14 @@ export default function MarketReferencePanel({ listing }: { listing: Listing }) 
         controller.signal,
       )
       .then((res) => {
-        if (active) setResponse(res);
+        if (!active) return;
+        setResponse(res);
+        onResolved?.(res.configured ? res.external : null);
       })
       .catch(() => {
-        if (active) setResponse(null);
+        if (!active) return;
+        setResponse(null);
+        onResolved?.(null);
       })
       .finally(() => {
         if (active) setLoading(false);

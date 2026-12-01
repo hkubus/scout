@@ -18,7 +18,7 @@ import { ScoutLogController } from './request-log';
 import { apiTokenCredentialId, bearerToken, clearedSessionCookie, isProtectedRoute, isSameOriginRequest, loadAuthConfig, matchesApiToken, parseCookies, SESSION_COOKIE, sessionCookie, SessionStore, trustProxySetting, verifyPassword } from './auth';
 import { CONSENT_PATH, isConnectedAppToken, isOAuthRoute, mcpChallenge, OAuthStore, registerOAuthRoutes } from './oauth';
 import { isAllowedHost, isCrossSiteBrowserRequest, isPubliclyBoundHost, mcpRateClass, RateLimiter, rateLimitKey, secretProblem, securityHeaders } from './security';
-import { FlipStore, MAX_FLIP_PHOTO_BYTES, MAX_FLIP_PHOTOS } from './flips';
+import { FlipStore, MAX_FLIP_PHOTO_BYTES, MAX_FLIP_PHOTOS, enrichFlipsWithMarketReference } from './flips';
 import { FLIP_CHANNELS, LISTING_CHANNELS, LISTING_CONDITIONS, PARCEL_SIZES } from '../src/profit';
 import { dashboardListingsParam, dashboardTopParam, ScoutService, ServiceError } from './service';
 import { LISTING_VERIFICATION_FILTERS } from './deals';
@@ -681,7 +681,12 @@ const flipFields = {
 };
 const flipIdParams = z.object({ id: z.coerce.number().int().positive() });
 
-app.get('/api/flips', async () => flips.list());
+app.get('/api/flips', async () => enrichFlipsWithMarketReference(flips.list(), externalPrice));
+app.get('/api/flips/opportunities', async (request, reply) => {
+  const parsed = z.object({ limit: z.coerce.number().int().min(1).max(30).optional().default(12) }).strict().safeParse(request.query);
+  if (!parsed.success) return reply.code(400).send({ error: 'Invalid flip opportunities limit' });
+  return { opportunities: service.flipOpportunities(parsed.data.limit) };
+});
 app.post('/api/flips', async (request, reply) => {
   const parsed = z.object(flipFields).strict().safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Invalid flip', details: parsed.error.flatten() });

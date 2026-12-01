@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, Download, ExternalLink, ImagePlus, Link2, LoaderCircle, Megaphone, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sparkles, Trash2, Wallet, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Check, Download, ExternalLink, ImagePlus, Link2, LoaderCircle, Megaphone, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sparkles, Trash2, Wallet, X } from "lucide-react";
 import { api, forgetInFlightGets } from "./api";
 import { subscribe, subscribeStatus } from "./events";
 import {
   DAC7_THRESHOLD,
+  DEFAULT_FEE_PRESETS,
   BUY_COST_NOTES,
   FEE_PRESET_NOTES,
   FLIP_CHANNELS,
@@ -13,6 +14,7 @@ import {
   NO_DELIVERY,
   PARCEL_SIZES,
   UNREGISTERED_QUARTERLY_LIMITS,
+  buyCost,
   readyToListGaps,
   readyToListMessage,
   suggestedListingPrice,
@@ -23,6 +25,7 @@ import {
   saleFee,
   salesRecord,
   salesRecordCsv,
+  type FeePreset,
   type FeePresets,
   type FlipChannel,
   type FlipListing,
@@ -31,11 +34,12 @@ import {
   type ListingCondition,
   type ParcelSize,
 } from "./profit";
+import { projectFlipFromMarket, suggestedResaleFromMarket } from "./pcpartsPricing";
 import { dayMonth, dayMonthYear, formatDate } from "./format";
 import { share, signed } from "./charts/format";
 import { computeFlipStats, formatSignedPln } from "./flipStats";
 import { FlipStatsPanel } from "./FlipStatsPanel";
-import type { Flip, FlipImport, FlipPhoto, ResaleListingDraft, Watch } from "./types";
+import type { ExternalPriceFigure, Flip, FlipImport, FlipOpportunity, FlipPhoto, ResaleListingDraft, Watch } from "./types";
 import { PageHeader } from "./ui";
 
 type ToastType = "success" | "error" | "info";
@@ -123,12 +127,161 @@ function Modal({ title, kicker, onClose, busy, children, footer }: { title: stri
   );
 }
 
-function FlipDialog({ flip, onClose, onSaved }: { flip: Flip | null; onClose: () => void; onSaved: (flip: Flip) => void }) {
-  const [title, setTitle] = useState(flip?.title ?? "");
+/** Prefill for adding a flip directly from a flip opportunity row. */
+interface NewFlipPreset {
+  title: string;
+  buyChannel: FlipChannel;
+  buyPrice: number;
+  buyCosts?: number;
+  listingKey?: string | null;
+  watchId?: string | null;
+  marketReference?: ExternalPriceFigure | null;
+}
+
+/**
+ * Debounced lookup against the local OLX PC-parts database. Gracefully returns
+ * null when pcparts is not configured or the title matches no PC part.
+ */
+function useExternalMarketReference(
+  title: string,
+  listingKey: string | null | undefined,
+  price: number | undefined,
+  initial: ExternalPriceFigure | null | undefined,
+): ExternalPriceFigure | null {
+  const [reference, setReference] = useState<ExternalPriceFigure | null>(initial ?? null);
+  const trimmed = title.trim();
+  const olxKey = listingKey && listingKey.toUpperCase().startsWith("OLX:") ? listingKey : undefined;
+
+  useEffect(() => {
+    if (trimmed.length < 3 && !olxKey) {
+      setReference(null);
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api
+        .externalPrice({ key: olxKey, q: trimmed || undefined, price }, controller.signal)
+        .then((res) => {
+          if (active) setReference(res.configured ? res.external : null);
+        })
+        .catch(() => {
+          if (active) setReference(null);
+        });
+    }, 280);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmed, olxKey, price]);
+
+  return reference;
+}
+
+function FlipMarketRefCard({
+  reference,
+  buyPrice,
+  buyCosts,
+  feePreset,
+  compact = false,
+  onPickPrice,
+}: {
+  reference: ExternalPriceFigure | null;
+  buyPrice?: number | null;
+  buyCosts?: number;
+  feePreset?: FeePreset;
+  compact?: boolean;
+  onPickPrice?: (price: number) => void;
+}) {
+  const suggested = suggestedResaleFromMarket(reference);
+  if (!reference || !suggested) return null;
+  const medianLabel = reference.typicalSource === "probable-sale-band" ? "Probable-sale median" : "Median asking";
+  const projection =
+    typeof buyPrice === "number" && Number.isFinite(buyPrice) && buyPrice > 0 && feePreset
+      ? projectFlipFromMarket({
+          buyPrice,
+          buyCosts: typeof buyCosts === "number" && Number.isFinite(buyCosts) ? buyCosts : 0,
+          preset: feePreset,
+          marketReference: reference,
+        })
+      : null;
+
+  return (
+    <div className={`flip-market-card${compact ? " flip-market-card--compact" : ""}`} aria-label="OLX PC-parts market reference">
+      <div className="flip-market-card-head">
+        <div>
+          <BarChart3 size={14} aria-hidden="true" />
+          <span className="search-market-badge">OLX PC-parts</span>
+          <strong>{reference.name}</strong>
+        </div>
+        {reference.url ? (
+          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="panel-link">
+            PC parts <ExternalLink size={12} />
+          </a>
+        ) : null}
+      </div>
+      <div className="flip-market-card-stats">
+        <span>{medianLabel} <strong>{formatZl(suggested.medianPrice)}</strong></span>
+        {suggested.p25Price !== null && suggested.p75Price !== null ? (
+          <span>p25–p75 <strong>{suggested.p25Price.toLocaleString("pl-PL")}–{formatZl(suggested.p75Price)}</strong></span>
+        ) : null}
+        <span>{suggested.samples} {reference.typicalSource === "probable-sale-band" ? "probable sales" : "listings"}</span>
+        <span title={suggested.basisLabel}>Est. resale <strong>{formatZl(suggested.resalePrice)}</strong></span>
+        {projection ? (
+          <span>
+            Est. net{" "}
+            <strong className={projection.net >= 0 ? "result-positive" : "result-negative"}>
+              {projection.net >= 0 ? "+" : "−"}{formatZl(Math.abs(projection.net))}
+            </strong>
+            {projection.marginPercent !== null ? ` (${projection.marginPercent}% margin)` : ""}
+          </span>
+        ) : null}
+      </div>
+      {onPickPrice ? (
+        <div className="flip-market-card-actions">
+          <span className="field-hint-inline">Fill target price:</span>
+          <button type="button" className="outline-button flip-market-chip" onClick={() => onPickPrice(suggested.resalePrice)}>
+            Est. resale {formatZl(suggested.resalePrice)}
+          </button>
+          {suggested.p25Price !== null && suggested.p25Price !== suggested.resalePrice ? (
+            <button type="button" className="outline-button flip-market-chip" onClick={() => onPickPrice(suggested.p25Price!)}>
+              p25 {formatZl(suggested.p25Price)}
+            </button>
+          ) : null}
+          {suggested.medianPrice !== suggested.resalePrice ? (
+            <button type="button" className="outline-button flip-market-chip" onClick={() => onPickPrice(suggested.medianPrice)}>
+              Median {formatZl(suggested.medianPrice)}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function FlipDialog({
+  flip,
+  preset,
+  feePresets,
+  onClose,
+  onSaved,
+}: {
+  flip: Flip | null;
+  preset?: NewFlipPreset | null;
+  feePresets: FeePresets;
+  onClose: () => void;
+  onSaved: (flip: Flip) => void;
+}) {
+  const [title, setTitle] = useState(flip?.title ?? preset?.title ?? "");
   const [boughtOn, setBoughtOn] = useState(flip?.boughtOn ?? todayDate());
-  const [buyChannel, setBuyChannel] = useState<FlipChannel>(flip?.buyChannel ?? "OLX");
-  const [buyPrice, setBuyPrice] = useState(flip ? String(flip.buyPrice) : "");
-  const [buyCosts, setBuyCosts] = useState(flip && flip.buyCosts ? String(flip.buyCosts) : "");
+  const [buyChannel, setBuyChannel] = useState<FlipChannel>(flip?.buyChannel ?? preset?.buyChannel ?? "OLX");
+  const [buyPrice, setBuyPrice] = useState(
+    flip ? String(flip.buyPrice) : preset?.buyPrice !== undefined ? String(preset.buyPrice) : "",
+  );
+  const [buyCosts, setBuyCosts] = useState(
+    flip && flip.buyCosts ? String(flip.buyCosts) : preset?.buyCosts ? String(preset.buyCosts) : "",
+  );
   const [listedOn, setListedOn] = useState<FlipChannel[]>(flip?.listedOn ?? []);
   const [note, setNote] = useState(flip?.note ?? "");
   const [busy, setBusy] = useState(false);
@@ -140,13 +293,25 @@ function FlipDialog({ flip, onClose, onSaved }: { flip: Flip | null; onClose: ()
   const price = toAmount(buyPrice);
   const costs = toAmount(buyCosts);
   const valid = Boolean(title.trim() && boughtOn && buyPrice.trim() && Number.isFinite(price) && Number.isFinite(costs));
+  const marketRef = useExternalMarketReference(
+    title,
+    flip?.listingKey ?? imported?.listingKey ?? preset?.listingKey ?? null,
+    Number.isFinite(price) && price > 0 ? price : undefined,
+    flip?.marketReference ?? preset?.marketReference ?? null,
+  );
   const save = async () => {
     if (!valid) return;
     setBusy(true);
     setError(null);
     try {
       const body = { title: title.trim(), boughtOn, buyChannel, buyPrice: price, buyCosts: costs, listedOn, note: note.trim() };
-      const result = flip ? await api.updateFlip(flip.id, body) : await api.createFlip({ ...body, listingKey: imported?.listingKey ?? null, watchId: imported?.watchId ?? null });
+      const result = flip
+        ? await api.updateFlip(flip.id, body)
+        : await api.createFlip({
+            ...body,
+            listingKey: imported?.listingKey ?? preset?.listingKey ?? null,
+            watchId: imported?.watchId ?? preset?.watchId ?? null,
+          });
       onSaved(result.flip);
     } catch (saveError) {
       setError(errorMessage(saveError));
@@ -245,6 +410,12 @@ function FlipDialog({ flip, onClose, onSaved }: { flip: Flip | null; onClose: ()
         <label className="field-label">Price paid (zł)<input inputMode="decimal" value={buyPrice} onChange={(event) => setBuyPrice(event.target.value)} placeholder="0" /></label>
         <label className="field-label" title="Shipping in, buyer fees, repairs">Extra costs (zł)<input inputMode="decimal" value={buyCosts} onChange={(event) => setBuyCosts(event.target.value)} placeholder="0" /></label>
       </div>
+      <FlipMarketRefCard
+        reference={marketRef}
+        buyPrice={Number.isFinite(price) && price > 0 ? price : null}
+        buyCosts={Number.isFinite(costs) ? costs : 0}
+        feePreset={feePresets[listedOn[0] ?? "OLX"]}
+      />
       <div className="field-label"><span title="Used for the delist checklist when it sells">Listed for sale on</span><ChannelToggles value={listedOn} onChange={setListedOn} /></div>
       <label className="field-label">Note <span className="field-hint-inline">optional</span><textarea value={note} onChange={(event) => setNote(event.target.value)} /></label>
       {error ? <div className="form-error" role="alert"><AlertTriangle size={15} />{error}</div> : null}
@@ -268,6 +439,7 @@ function SellDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; feePre
   const valid = Boolean(soldOn && salePrice.trim() && Number.isFinite(price) && price > 0 && Number.isFinite(fee) && Number.isFinite(costs) && soldOn >= flip.boughtOn);
   const net = valid ? flipNet({ buyPrice: flip.buyPrice, buyCosts: flip.buyCosts, salePrice: price, saleFee: fee, saleCosts: costs }) : null;
   const otherListings = flip.listedOn.filter((listed) => listed !== channel);
+  const marketRef = useExternalMarketReference(flip.title, flip.listingKey, flipCost(flip), flip.marketReference ?? null);
   const save = async () => {
     if (!valid) return;
     setBusy(true);
@@ -292,6 +464,7 @@ function SellDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; feePre
         <label className="field-label">Sold on<input type="date" value={soldOn} min={flip.boughtOn} onChange={(event) => setSoldOn(event.target.value)} /></label>
         <label className="field-label">Sold on platform<select value={channel} onChange={(event) => { setChannel(event.target.value as FlipChannel); setFeeOverride(""); }}>{FLIP_CHANNELS.map((option) => <option key={option}>{option}</option>)}</select></label>
       </div>
+      <FlipMarketRefCard reference={marketRef} compact />
       <div className="field-row">
         <label className="field-label">Sale price <span className="field-hint-inline">what the buyer paid for the item</span><input autoFocus inputMode="decimal" value={salePrice} onChange={(event) => setSalePrice(event.target.value)} placeholder="0" /></label>
         <label className="field-label">Platform fee <span className="field-hint-inline">{feePresets[channel].percent}%{feePresets[channel].fixed ? ` + ${formatZl(feePresets[channel].fixed)}` : ""} preset</span><input inputMode="decimal" value={feeOverride} onChange={(event) => setFeeOverride(event.target.value)} placeholder={formatZl(presetFee)} /></label>
@@ -365,6 +538,7 @@ function ListingDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; fee
   const [error, setError] = useState<string | null>(null);
   const [drafting, setDrafting] = useState(false);
   const [draftNote, setDraftNote] = useState<string | null>(null);
+  const marketRef = useExternalMarketReference(title, flip.listingKey, flipCost(flip), flip.marketReference ?? null);
   const base = toAmount(basePrice);
   const suggestion = (channel: FlipChannel) => {
     const suggested = Number.isFinite(base) && base > 0 ? suggestedListingPrice(base, feePresets[channel]) : null;
@@ -483,6 +657,13 @@ function ListingDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; fee
         {draftNote ? <small className="field-hint">{draftNote}</small> : null}
       </div>
       <label className="field-label">Category<input value={category} onChange={(event) => setCategory(event.target.value)} maxLength={80} placeholder="Kind of item, e.g. Słuchawki; the extension picks the closest category" /></label>
+      <FlipMarketRefCard
+        reference={marketRef}
+        buyPrice={flip.buyPrice}
+        buyCosts={flip.buyCosts}
+        feePreset={feePresets.OLX}
+        onPickPrice={(picked) => setBasePrice(String(picked))}
+      />
       <div className="field-row">
         <label className="field-label">Condition<select value={condition} onChange={(event) => setCondition(event.target.value as ListingCondition | "")}><option value="">Set on each site</option>{LISTING_CONDITIONS.map((option) => <option key={option} value={option}>{LISTING_CONDITION_LABELS[option].label}</option>)}</select></label>
         <label className="field-label">You want to receive <span>before fees, PLN</span><input inputMode="decimal" value={basePrice} onChange={(event) => setBasePrice(event.target.value)} placeholder="e.g. 1450" /></label>
@@ -688,11 +869,13 @@ function FeePresetsPanel({ presets, onSaved, onToast }: { presets: FeePresets; o
 
 export default function FlipsPage({ onToast, watches = [] }: { onToast: (message: string, type?: ToastType) => void; watches?: Watch[] }) {
   const [flips, setFlips] = useState<Flip[]>([]);
+  const [opportunities, setOpportunities] = useState<FlipOpportunity[]>([]);
   const [feePresets, setFeePresets] = useState<FeePresets | null>(null);
   const [fetchedWatches, setFetchedWatches] = useState<Watch[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [pageTab, setPageTab] = useState<"ledger" | "stats">("ledger");
   const [editing, setEditing] = useState<Flip | "new" | null>(null);
+  const [newFlipPreset, setNewFlipPreset] = useState<NewFlipPreset | null>(null);
   const [selling, setSelling] = useState<Flip | null>(null);
   const [listing, setListing] = useState<Flip | null>(null);
   const [readying, setReadying] = useState<Flip | null>(null);
@@ -722,9 +905,13 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
 
   const load = async () => {
     try {
-      const result = await api.flips();
+      const [result, oppResult] = await Promise.all([
+        api.flips(),
+        api.flipOpportunities(10).catch(() => ({ opportunities: [] as FlipOpportunity[] })),
+      ]);
       setFlips(result.flips);
       setFeePresets(result.feePresets);
+      setOpportunities(oppResult.opportunities);
     } catch (loadError) {
       onToast(errorMessage(loadError), "error");
     } finally {
@@ -808,10 +995,24 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
   const dac7Warning = summary.byPlatform.some((platform) => platform.count >= DAC7_THRESHOLD.sales * 0.8);
   const allTimeKpis = useMemo(() => computeFlipStats(flips, { watchNames }).kpis, [flips, watchNames]);
 
+  const openOpportunityAsFlip = (opp: FlipOpportunity) => {
+    const presets = feePresets ?? DEFAULT_FEE_PRESETS;
+    setNewFlipPreset({
+      title: opp.title.slice(0, 200),
+      buyChannel: opp.marketplace,
+      buyPrice: opp.price,
+      buyCosts: Math.round(buyCost(opp.price, presets[opp.marketplace])),
+      listingKey: opp.listingKey,
+      watchId: opp.watchId,
+      marketReference: opp.marketReference,
+    });
+    setEditing("new");
+  };
+
   return (
     <>
       <PageHeader title="Flips">
-        <button className="primary-button" onClick={() => setEditing("new")}><Plus size={18} />Add flip</button>
+        <button className="primary-button" onClick={() => { setNewFlipPreset(null); setEditing("new"); }}><Plus size={18} />Add flip</button>
       </PageHeader>
 
       <div className="overview-summary" aria-label="Flip summary">
@@ -884,16 +1085,85 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
               <div className="table-loading"><LoaderCircle size={18} className="spin" />Loading flips…</div>
             ) : shown.length ? (
               <div className="flips-table" role="table">
-                <div className="flips-row flips-row--head" role="row"><span>Item</span><span>Bought</span><span>Cost</span><span>Sold</span><span>Net</span><span /></div>
+                <div className="flips-row flips-row--head" role="row">
+                  <span>Item</span>
+                  <span>Bought</span>
+                  <span>Cost</span>
+                  <span>{view === "unsold" ? "Market / Ask" : "Sold"}</span>
+                  <span>{view === "unsold" ? "Est. net" : "Net"}</span>
+                  <span />
+                </div>
                 {shown.map((flip) => {
                   const net = flipNet(flip);
+                  const presets = feePresets ?? DEFAULT_FEE_PRESETS;
+                  const userAsk = flip.listing
+                    ? flip.listing.basePrice ?? flip.listing.prices.OLX ?? flip.listing.prices["Allegro Lokalnie"] ?? flip.listing.prices.Vinted ?? null
+                    : null;
+                  const targetChannel = flip.listedOn[0] ?? flip.buyChannel ?? "OLX";
+                  const projection = !flip.soldOn
+                    ? projectFlipFromMarket({
+                        buyPrice: flip.buyPrice,
+                        buyCosts: flip.buyCosts,
+                        preset: presets[targetChannel],
+                        userAskingPrice: userAsk,
+                        marketReference: flip.marketReference,
+                      })
+                    : null;
+                  const marketSuggested = !flip.soldOn ? suggestedResaleFromMarket(flip.marketReference) : null;
                   return (
                     <div className="flips-row" role="row" key={flip.id}>
                       <span><strong>{flip.title}</strong>{flip.note ? <small>{flip.note}</small> : null}{!flip.soldOn && flip.listedOn.length ? <small>Listed on {flip.listedOn.join(", ")}</small> : null}{!flip.soldOn && !flip.readyToList && (flip.listing || flip.photos.length) ? <small>Listing draft{flip.photos.length ? ` · ${flip.photos.length} photo${flip.photos.length === 1 ? "" : "s"}` : ""}</small> : null}{flip.listingChannels.length ? <small className="ready-summary">{flip.readyToList ? "Ready to list: " : ""}{flip.listingChannels.map((item, index) => <span key={item.channel}>{index ? " · " : ""}{item.url ? <a href={item.url} target="_blank" rel="noopener noreferrer">{item.channel} {LISTING_STATUS_LABELS[item.status].toLowerCase()}</a> : `${item.channel} ${LISTING_STATUS_LABELS[item.status].toLowerCase()}`}</span>)}</small> : null}</span>
                       <span data-label="Bought">{formatDay(flip.boughtOn)}<small>{flip.buyChannel}</small></span>
                       <span data-label="Cost">{formatZl(flipCost(flip))}</span>
-                      {flip.soldOn ? <span data-label="Sold">{formatZl(flip.salePrice!)}<small>{formatDay(flip.soldOn)} · {flip.saleChannel}{flip.saleFee ? ` · fee ${formatZl(flip.saleFee)}` : ""}</small></span> : <span className="flips-row-empty" />}
-                      {flip.soldOn ? <strong data-label="Net" className={net === null ? "" : net >= 0 ? "result-positive" : "result-negative"}>{net === null ? "—" : formatZl(net)}</strong> : <span className="flips-row-empty" />}
+                      {flip.soldOn ? (
+                        <span data-label="Sold">{formatZl(flip.salePrice!)}<small>{formatDay(flip.soldOn)} · {flip.saleChannel}{flip.saleFee ? ` · fee ${formatZl(flip.saleFee)}` : ""}</small></span>
+                      ) : marketSuggested || userAsk !== null ? (
+                        <span data-label="Market / Ask">
+                          {marketSuggested ? (
+                            <>
+                              <span>
+                                {formatZl(marketSuggested.medianPrice)}{" "}
+                                {flip.marketReference?.url ? (
+                                  <a href={flip.marketReference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">OLX PC-parts</a>
+                                ) : (
+                                  <small>OLX PC-parts</small>
+                                )}
+                              </span>
+                              <small>
+                                {marketSuggested.p25Price !== null && marketSuggested.p75Price !== null
+                                  ? `p25–p75 ${marketSuggested.p25Price.toLocaleString("pl-PL")}–${formatZl(marketSuggested.p75Price)}`
+                                  : `${marketSuggested.samples} samples`}
+                                {userAsk !== null ? ` · Ask ${formatZl(userAsk)}` : ""}
+                              </small>
+                            </>
+                          ) : (
+                            <>
+                              <span>Ask {formatZl(userAsk!)}</span>
+                              <small>your listing</small>
+                            </>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="flips-row-empty" />
+                      )}
+                      {flip.soldOn ? (
+                        <strong data-label="Net" className={net === null ? "" : net >= 0 ? "result-positive" : "result-negative"}>{net === null ? "—" : formatZl(net)}</strong>
+                      ) : projection ? (
+                        <span
+                          data-label="Est. net"
+                          title={`Estimated resale ${formatZl(projection.resalePrice)} (${projection.sourceLabel}) on ${targetChannel}, less ${formatZl(projection.fee)} fee and ${formatZl(flipCost(flip))} cost.`}
+                        >
+                          <strong className={projection.net >= 0 ? "result-positive" : "result-negative"}>
+                            ~{projection.net >= 0 ? "+" : "−"}{formatZl(Math.abs(projection.net))}
+                          </strong>
+                          <small>
+                            {projection.source === "user-ask" ? "at ask" : "OLX PC-parts"}
+                            {projection.marginPercent !== null ? ` · ${projection.marginPercent}%` : ""}
+                          </small>
+                        </span>
+                      ) : (
+                        <span className="flips-row-empty" />
+                      )}
                       <span className="flips-actions">
                         {flip.soldOn ? null : <button className="outline-button" onClick={() => setSelling(flip)} disabled={!feePresets}>Mark sold</button>}
                         <RowMenu
@@ -902,7 +1172,7 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
                             ...(flip.soldOn ? [{ label: "Edit sale", icon: <Pencil size={15} />, onSelect: () => setSelling(flip) }] : []),
                             ...(!flip.soldOn && feePresets ? [{ label: "Listing text and photos", icon: <Megaphone size={15} />, onSelect: () => setListing(flip) }] : []),
                             ...(!flip.soldOn ? [{ label: flip.readyToList ? "Ready to list: status" : "Ready to list…", icon: <Send size={15} />, onSelect: () => setReadying(flip) }] : []),
-                            { label: flip.soldOn ? "Edit purchase" : "Edit", icon: <Pencil size={15} />, onSelect: () => setEditing(flip) },
+                            { label: flip.soldOn ? "Edit purchase" : "Edit", icon: <Pencil size={15} />, onSelect: () => { setNewFlipPreset(null); setEditing(flip); } },
                             ...(flip.soldOn ? [{ label: "Remove sale", icon: <RotateCcw size={15} />, onSelect: () => void unsell(flip) }] : []),
                             { label: "Delete", icon: <Trash2 size={15} />, danger: true, onSelect: () => void remove(flip) },
                           ]}
@@ -920,6 +1190,66 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
               </div>
             )}
           </section>
+
+          {opportunities.length ? (
+            <section className="flips-panel" aria-label="Flip opportunities">
+              <div className="panel-title">
+                <h3>Flip opportunities</h3>
+                <small className="field-hint-inline">{opportunities.length} active listings with positive estimated net</small>
+              </div>
+              <div className="flips-table flips-table--opportunities" role="table">
+                <div className="flips-row flips-row--head" role="row">
+                  <span>Listing</span>
+                  <span>Ask</span>
+                  <span>Est. resale</span>
+                  <span>Est. net</span>
+                  <span />
+                </div>
+                {opportunities.map((opp) => (
+                  <div className="flips-row" role="row" key={opp.id}>
+                    <span>
+                      <a href={opp.url} target="_blank" rel="noopener noreferrer" className="flips-opp-title">
+                        <strong>{opp.title}</strong> <ExternalLink size={12} />
+                      </a>
+                      <small>{opp.marketplace} · {opp.watch} · {opp.observed}</small>
+                    </span>
+                    <span data-label="Ask">
+                      <strong>{formatZl(opp.price)}</strong>
+                      {opp.resaleBasis.buyCosts > 0 ? <small>+{formatZl(opp.resaleBasis.buyCosts)} buy costs</small> : null}
+                    </span>
+                    <span data-label="Est. resale">
+                      <strong>{formatZl(opp.resaleBasis.resalePrice)}</strong>
+                      <small>
+                        {opp.resaleBasis.source === "pcparts-market" ? (
+                          <>
+                            <span className="search-market-badge">OLX PC-parts</span>{" "}
+                            {opp.marketReference?.url ? (
+                              <a href={opp.marketReference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">
+                                {opp.marketReference.name}
+                              </a>
+                            ) : (
+                              opp.resaleBasis.label
+                            )}
+                          </>
+                        ) : (
+                          opp.resaleBasis.label
+                        )}
+                      </small>
+                    </span>
+                    <span data-label="Est. net">
+                      <strong className="result-positive">+{formatZl(opp.estimatedNet)}</strong>
+                      {opp.marginPercent !== null ? <small>{opp.marginPercent}% margin</small> : null}
+                    </span>
+                    <span className="flips-actions">
+                      <button type="button" className="outline-button" onClick={() => openOpportunityAsFlip(opp)}>
+                        <Plus size={14} />Log buy
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
 
           <details className="flips-panel flips-section" open={dac7Warning}>
             <summary>DAC7: sales per platform in {current.year}</summary>
@@ -957,7 +1287,15 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
         </>
       )}
 
-      {editing ? <FlipDialog flip={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={(flip) => { replaceFlip(flip); setEditing(null); onToast(`${flip.title} saved.`); }} /> : null}
+      {editing ? (
+        <FlipDialog
+          flip={editing === "new" ? null : editing}
+          preset={editing === "new" ? newFlipPreset : null}
+          feePresets={feePresets ?? DEFAULT_FEE_PRESETS}
+          onClose={() => { setEditing(null); setNewFlipPreset(null); }}
+          onSaved={(flip) => { replaceFlip(flip); setEditing(null); setNewFlipPreset(null); onToast(`${flip.title} saved.`); void load(); }}
+        />
+      ) : null}
       {listing && feePresets ? <ListingDialog flip={listing} feePresets={feePresets} onClose={() => { setListing(null); void load(); }} onSaved={(flip) => { replaceFlip(flip); setListing(null); onToast(`Listing for ${flip.title} saved.`); }} /> : null}
       {readying ? <ReadyDialog flip={readying} onClose={() => setReadying(null)} onSaved={(flip, message) => { replaceFlip(flip); setReadying(null); onToast(message); }} onEditListing={() => { setListing(readying); setReadying(null); }} /> : null}
       {selling && feePresets ? <SellDialog flip={selling} feePresets={feePresets} onClose={() => setSelling(null)} onSaved={(flip) => { replaceFlip(flip); setSelling(null); onToast(`Sale of ${flip.title} recorded.`); }} /> : null}
