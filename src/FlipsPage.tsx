@@ -32,7 +32,10 @@ import {
   type ParcelSize,
 } from "./profit";
 import { dayMonth, dayMonthYear, formatDate } from "./format";
-import type { Flip, FlipImport, FlipPhoto, ResaleListingDraft } from "./types";
+import { share, signed } from "./charts/format";
+import { computeFlipStats, formatSignedPln } from "./flipStats";
+import { FlipStatsPanel } from "./FlipStatsPanel";
+import type { Flip, FlipImport, FlipPhoto, ResaleListingDraft, Watch } from "./types";
 import { PageHeader } from "./ui";
 
 type ToastType = "success" | "error" | "info";
@@ -683,10 +686,12 @@ function FeePresetsPanel({ presets, onSaved, onToast }: { presets: FeePresets; o
   );
 }
 
-export default function FlipsPage({ onToast }: { onToast: (message: string, type?: ToastType) => void }) {
+export default function FlipsPage({ onToast, watches = [] }: { onToast: (message: string, type?: ToastType) => void; watches?: Watch[] }) {
   const [flips, setFlips] = useState<Flip[]>([]);
   const [feePresets, setFeePresets] = useState<FeePresets | null>(null);
+  const [fetchedWatches, setFetchedWatches] = useState<Watch[] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pageTab, setPageTab] = useState<"ledger" | "stats">("ledger");
   const [editing, setEditing] = useState<Flip | "new" | null>(null);
   const [selling, setSelling] = useState<Flip | null>(null);
   const [listing, setListing] = useState<Flip | null>(null);
@@ -695,6 +700,25 @@ export default function FlipsPage({ onToast }: { onToast: (message: string, type
   const current = quarterOf(today);
   const [recordQuarter, setRecordQuarter] = useState(`${current.year}-Q${current.quarter}`);
   const [ledgerView, setLedgerView] = useState<"unsold" | "sold" | null>(null);
+
+  const watchNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const watch of watches) map.set(watch.id, watch.name);
+    for (const watch of fetchedWatches ?? []) map.set(watch.id, watch.name);
+    return map;
+  }, [watches, fetchedWatches]);
+
+  // Resolve watch names for linked flips when opening /flips directly or for archived watches.
+  useEffect(() => {
+    if (fetchedWatches !== null) return;
+    const needsWatchLookup = flips.some((flip) => flip.watchId && !watchNames.has(flip.watchId));
+    if (!needsWatchLookup) return;
+    const controller = new AbortController();
+    void api.watches(true, controller.signal)
+      .then((result) => setFetchedWatches(result.watches))
+      .catch(() => {});
+    return () => controller.abort();
+  }, [flips, watchNames, fetchedWatches]);
 
   const load = async () => {
     try {
@@ -782,6 +806,7 @@ export default function FlipsPage({ onToast }: { onToast: (message: string, type
   const view = ledgerView ?? (summary.openCount ? "unsold" : "sold");
   const shown = flips.filter((flip) => (view === "unsold") === !flip.soldOn);
   const dac7Warning = summary.byPlatform.some((platform) => platform.count >= DAC7_THRESHOLD.sales * 0.8);
+  const allTimeKpis = useMemo(() => computeFlipStats(flips, { watchNames }).kpis, [flips, watchNames]);
 
   return (
     <>
@@ -793,6 +818,14 @@ export default function FlipsPage({ onToast }: { onToast: (message: string, type
         <span><strong>{formatZl(summary.quarterNet)}</strong> net in Q{current.quarter}</span>
         <span><strong>{formatZl(summary.yearNet)}</strong> net in {current.year}</span>
         <span><strong>{summary.openCount}</strong> unsold ({formatZl(summary.openCost)} tied up)</span>
+        {allTimeKpis.soldCount > 0 ? (
+          <button type="button" onClick={() => setPageTab("stats")}>
+            <strong>
+              {allTimeKpis.overallRoi !== null ? signed(allTimeKpis.overallRoi) : formatSignedPln(allTimeKpis.totalRealizedProfit)}
+            </strong>{" "}
+            all-time ROI{allTimeKpis.winRate !== null ? ` · ${share(allTimeKpis.winRate, 0)} win` : ""}
+          </button>
+        ) : null}
       </div>
 
       {limit ? (
@@ -812,88 +845,117 @@ export default function FlipsPage({ onToast }: { onToast: (message: string, type
         <div className="form-error flips-alert" role="status"><AlertTriangle size={15} />Sold but still listed elsewhere: {summary.stillListed.map((flip) => `${flip.title} (${flip.listedOn.filter((channel) => channel !== flip.saleChannel && !flip.delisted.includes(channel)).join(", ")})`).join("; ")}.</div>
       ) : null}
 
-      <section className="flips-panel">
-        <div className="panel-title">
-          <h3>Ledger</h3>
-          <div className="segmented" role="group" aria-label="Ledger">
-            <button type="button" aria-pressed={view === "unsold"} className={view === "unsold" ? "segmented-option segmented-option--active" : "segmented-option"} onClick={() => setLedgerView("unsold")}>Unsold ({summary.openCount})</button>
-            <button type="button" aria-pressed={view === "sold"} className={view === "sold" ? "segmented-option segmented-option--active" : "segmented-option"} onClick={() => setLedgerView("sold")}>Sold ({summary.soldCount})</button>
-          </div>
-        </div>
-        {loading ? (
+      <nav className="section-tabs flips-tabs" aria-label="Flips views">
+        <button
+          type="button"
+          className={`section-tab${pageTab === "ledger" ? " section-tab--active" : ""}`}
+          aria-current={pageTab === "ledger" ? "page" : undefined}
+          onClick={() => setPageTab("ledger")}
+        >
+          Ledger
+        </button>
+        <button
+          type="button"
+          className={`section-tab${pageTab === "stats" ? " section-tab--active" : ""}`}
+          aria-current={pageTab === "stats" ? "page" : undefined}
+          onClick={() => setPageTab("stats")}
+        >
+          Stats &amp; charts
+        </button>
+      </nav>
+
+      {pageTab === "stats" ? (
+        loading ? (
           <div className="table-loading"><LoaderCircle size={18} className="spin" />Loading flips…</div>
-        ) : shown.length ? (
-          <div className="flips-table" role="table">
-            <div className="flips-row flips-row--head" role="row"><span>Item</span><span>Bought</span><span>Cost</span><span>Sold</span><span>Net</span><span /></div>
-            {shown.map((flip) => {
-              const net = flipNet(flip);
-              return (
-                <div className="flips-row" role="row" key={flip.id}>
-                  <span><strong>{flip.title}</strong>{flip.note ? <small>{flip.note}</small> : null}{!flip.soldOn && flip.listedOn.length ? <small>Listed on {flip.listedOn.join(", ")}</small> : null}{!flip.soldOn && !flip.readyToList && (flip.listing || flip.photos.length) ? <small>Listing draft{flip.photos.length ? ` · ${flip.photos.length} photo${flip.photos.length === 1 ? "" : "s"}` : ""}</small> : null}{flip.listingChannels.length ? <small className="ready-summary">{flip.readyToList ? "Ready to list: " : ""}{flip.listingChannels.map((item, index) => <span key={item.channel}>{index ? " · " : ""}{item.url ? <a href={item.url} target="_blank" rel="noopener noreferrer">{item.channel} {LISTING_STATUS_LABELS[item.status].toLowerCase()}</a> : `${item.channel} ${LISTING_STATUS_LABELS[item.status].toLowerCase()}`}</span>)}</small> : null}</span>
-                  <span data-label="Bought">{formatDay(flip.boughtOn)}<small>{flip.buyChannel}</small></span>
-                  <span data-label="Cost">{formatZl(flipCost(flip))}</span>
-                  {flip.soldOn ? <span data-label="Sold">{formatZl(flip.salePrice!)}<small>{formatDay(flip.soldOn)} · {flip.saleChannel}{flip.saleFee ? ` · fee ${formatZl(flip.saleFee)}` : ""}</small></span> : <span className="flips-row-empty" />}
-                  {flip.soldOn ? <strong data-label="Net" className={net === null ? "" : net >= 0 ? "result-positive" : "result-negative"}>{net === null ? "—" : formatZl(net)}</strong> : <span className="flips-row-empty" />}
-                  <span className="flips-actions">
-                    {flip.soldOn ? null : <button className="outline-button" onClick={() => setSelling(flip)} disabled={!feePresets}>Mark sold</button>}
-                    <RowMenu
-                      label={`More actions for ${flip.title}`}
-                      items={[
-                        ...(flip.soldOn ? [{ label: "Edit sale", icon: <Pencil size={15} />, onSelect: () => setSelling(flip) }] : []),
-                        ...(!flip.soldOn && feePresets ? [{ label: "Listing text and photos", icon: <Megaphone size={15} />, onSelect: () => setListing(flip) }] : []),
-                        ...(!flip.soldOn ? [{ label: flip.readyToList ? "Ready to list: status" : "Ready to list…", icon: <Send size={15} />, onSelect: () => setReadying(flip) }] : []),
-                        { label: flip.soldOn ? "Edit purchase" : "Edit", icon: <Pencil size={15} />, onSelect: () => setEditing(flip) },
-                        ...(flip.soldOn ? [{ label: "Remove sale", icon: <RotateCcw size={15} />, onSelect: () => void unsell(flip) }] : []),
-                        { label: "Delete", icon: <Trash2 size={15} />, danger: true, onSelect: () => void remove(flip) },
-                      ]}
-                    />
-                  </span>
-                </div>
-              );
-            })}
-          </div>
         ) : (
-          <div className="page-empty">
-            <Wallet size={22} />
-            <strong>{flips.length ? (view === "unsold" ? "Everything has sold" : "No sales recorded yet") : "No flips yet"}</strong>
-            <span>{flips.length ? "" : "Add one here, or use “I bought this” in a listing's details. Your own prices never feed Scout's market statistics."}</span>
-          </div>
-        )}
-      </section>
-
-      <details className="flips-panel flips-section" open={dac7Warning}>
-        <summary>DAC7: sales per platform in {current.year}</summary>
-        <p className="field-hint">A platform reports you to the tax office once you reach {DAC7_THRESHOLD.sales} sales or {DAC7_THRESHOLD.euro.toLocaleString("pl-PL")} € of sales on it in a year. It is only a report and creates no tax by itself.</p>
-        <div className="flips-dac7">
-          {summary.byPlatform.map((platform) => (
-            <div key={platform.channel} className={platform.count >= DAC7_THRESHOLD.sales * 0.8 ? "flips-dac7--warn" : ""}>
-              <span>{platform.channel}</span>
-              <strong>{platform.count} / {DAC7_THRESHOLD.sales}</strong>
-              <small>{formatZl(platform.revenue)} in sales</small>
+          <FlipStatsPanel flips={flips} watchNames={watchNames} today={today} />
+        )
+      ) : (
+        <>
+          <section className="flips-panel">
+            <div className="panel-title">
+              <h3>Ledger</h3>
+              <div className="segmented" role="group" aria-label="Ledger">
+                <button type="button" aria-pressed={view === "unsold"} className={view === "unsold" ? "segmented-option segmented-option--active" : "segmented-option"} onClick={() => setLedgerView("unsold")}>Unsold ({summary.openCount})</button>
+                <button type="button" aria-pressed={view === "sold"} className={view === "sold" ? "segmented-option segmented-option--active" : "segmented-option"} onClick={() => setLedgerView("sold")}>Sold ({summary.soldCount})</button>
+              </div>
             </div>
-          ))}
-        </div>
-      </details>
+            {loading ? (
+              <div className="table-loading"><LoaderCircle size={18} className="spin" />Loading flips…</div>
+            ) : shown.length ? (
+              <div className="flips-table" role="table">
+                <div className="flips-row flips-row--head" role="row"><span>Item</span><span>Bought</span><span>Cost</span><span>Sold</span><span>Net</span><span /></div>
+                {shown.map((flip) => {
+                  const net = flipNet(flip);
+                  return (
+                    <div className="flips-row" role="row" key={flip.id}>
+                      <span><strong>{flip.title}</strong>{flip.note ? <small>{flip.note}</small> : null}{!flip.soldOn && flip.listedOn.length ? <small>Listed on {flip.listedOn.join(", ")}</small> : null}{!flip.soldOn && !flip.readyToList && (flip.listing || flip.photos.length) ? <small>Listing draft{flip.photos.length ? ` · ${flip.photos.length} photo${flip.photos.length === 1 ? "" : "s"}` : ""}</small> : null}{flip.listingChannels.length ? <small className="ready-summary">{flip.readyToList ? "Ready to list: " : ""}{flip.listingChannels.map((item, index) => <span key={item.channel}>{index ? " · " : ""}{item.url ? <a href={item.url} target="_blank" rel="noopener noreferrer">{item.channel} {LISTING_STATUS_LABELS[item.status].toLowerCase()}</a> : `${item.channel} ${LISTING_STATUS_LABELS[item.status].toLowerCase()}`}</span>)}</small> : null}</span>
+                      <span data-label="Bought">{formatDay(flip.boughtOn)}<small>{flip.buyChannel}</small></span>
+                      <span data-label="Cost">{formatZl(flipCost(flip))}</span>
+                      {flip.soldOn ? <span data-label="Sold">{formatZl(flip.salePrice!)}<small>{formatDay(flip.soldOn)} · {flip.saleChannel}{flip.saleFee ? ` · fee ${formatZl(flip.saleFee)}` : ""}</small></span> : <span className="flips-row-empty" />}
+                      {flip.soldOn ? <strong data-label="Net" className={net === null ? "" : net >= 0 ? "result-positive" : "result-negative"}>{net === null ? "—" : formatZl(net)}</strong> : <span className="flips-row-empty" />}
+                      <span className="flips-actions">
+                        {flip.soldOn ? null : <button className="outline-button" onClick={() => setSelling(flip)} disabled={!feePresets}>Mark sold</button>}
+                        <RowMenu
+                          label={`More actions for ${flip.title}`}
+                          items={[
+                            ...(flip.soldOn ? [{ label: "Edit sale", icon: <Pencil size={15} />, onSelect: () => setSelling(flip) }] : []),
+                            ...(!flip.soldOn && feePresets ? [{ label: "Listing text and photos", icon: <Megaphone size={15} />, onSelect: () => setListing(flip) }] : []),
+                            ...(!flip.soldOn ? [{ label: flip.readyToList ? "Ready to list: status" : "Ready to list…", icon: <Send size={15} />, onSelect: () => setReadying(flip) }] : []),
+                            { label: flip.soldOn ? "Edit purchase" : "Edit", icon: <Pencil size={15} />, onSelect: () => setEditing(flip) },
+                            ...(flip.soldOn ? [{ label: "Remove sale", icon: <RotateCcw size={15} />, onSelect: () => void unsell(flip) }] : []),
+                            { label: "Delete", icon: <Trash2 size={15} />, danger: true, onSelect: () => void remove(flip) },
+                          ]}
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="page-empty">
+                <Wallet size={22} />
+                <strong>{flips.length ? (view === "unsold" ? "Everything has sold" : "No sales recorded yet") : "No flips yet"}</strong>
+                <span>{flips.length ? "" : "Add one here, or use “I bought this” in a listing's details. Your own prices never feed Scout's market statistics."}</span>
+              </div>
+            )}
+          </section>
 
-      <details className="flips-panel flips-section">
-        <summary>Sales record (uproszczona ewidencja sprzedaży)</summary>
-        <div className="flips-record-controls">
-          <select aria-label="Quarter" value={recordQuarter} onChange={(event) => setRecordQuarter(event.target.value)}>
-            {quarterOptions.map((key) => <option key={key} value={key}>{key.replace("-", " ")}</option>)}
-          </select>
-          <button className="outline-button" disabled={!record.length} onClick={downloadRecord}><Download size={15} />Download CSV</button>
-        </div>
-        {record.length ? (
-          <div className="flips-table flips-table--record" role="table">
-            <div className="flips-row flips-row--head" role="row"><span>Lp.</span><span>Date</span><span>Sales that day</span><span>Quarter to date</span></div>
-            {record.map((row) => (
-              <div className="flips-row" role="row" key={row.date}><span>{row.index}</span><span>{formatDay(row.date)}</span><span>{formatZl(row.daySales)}</span><strong>{formatZl(row.quarterToDate)}</strong></div>
-            ))}
-          </div>
-        ) : <div className="panel-empty">No sales in {recordQuarter.replace("-", " ")}.</div>}
-      </details>
+          <details className="flips-panel flips-section" open={dac7Warning}>
+            <summary>DAC7: sales per platform in {current.year}</summary>
+            <p className="field-hint">A platform reports you to the tax office once you reach {DAC7_THRESHOLD.sales} sales or {DAC7_THRESHOLD.euro.toLocaleString("pl-PL")} € of sales on it in a year. It is only a report and creates no tax by itself.</p>
+            <div className="flips-dac7">
+              {summary.byPlatform.map((platform) => (
+                <div key={platform.channel} className={platform.count >= DAC7_THRESHOLD.sales * 0.8 ? "flips-dac7--warn" : ""}>
+                  <span>{platform.channel}</span>
+                  <strong>{platform.count} / {DAC7_THRESHOLD.sales}</strong>
+                  <small>{formatZl(platform.revenue)} in sales</small>
+                </div>
+              ))}
+            </div>
+          </details>
 
-      {feePresets ? <FeePresetsPanel key={JSON.stringify(feePresets)} presets={feePresets} onSaved={setFeePresets} onToast={onToast} /> : null}
+          <details className="flips-panel flips-section">
+            <summary>Sales record (uproszczona ewidencja sprzedaży)</summary>
+            <div className="flips-record-controls">
+              <select aria-label="Quarter" value={recordQuarter} onChange={(event) => setRecordQuarter(event.target.value)}>
+                {quarterOptions.map((key) => <option key={key} value={key}>{key.replace("-", " ")}</option>)}
+              </select>
+              <button className="outline-button" disabled={!record.length} onClick={downloadRecord}><Download size={15} />Download CSV</button>
+            </div>
+            {record.length ? (
+              <div className="flips-table flips-table--record" role="table">
+                <div className="flips-row flips-row--head" role="row"><span>Lp.</span><span>Date</span><span>Sales that day</span><span>Quarter to date</span></div>
+                {record.map((row) => (
+                  <div className="flips-row" role="row" key={row.date}><span>{row.index}</span><span>{formatDay(row.date)}</span><span>{formatZl(row.daySales)}</span><strong>{formatZl(row.quarterToDate)}</strong></div>
+                ))}
+              </div>
+            ) : <div className="panel-empty">No sales in {recordQuarter.replace("-", " ")}.</div>}
+          </details>
+
+          {feePresets ? <FeePresetsPanel key={JSON.stringify(feePresets)} presets={feePresets} onSaved={setFeePresets} onToast={onToast} /> : null}
+        </>
+      )}
 
       {editing ? <FlipDialog flip={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={(flip) => { replaceFlip(flip); setEditing(null); onToast(`${flip.title} saved.`); }} /> : null}
       {listing && feePresets ? <ListingDialog flip={listing} feePresets={feePresets} onClose={() => { setListing(null); void load(); }} onSaved={(flip) => { replaceFlip(flip); setListing(null); onToast(`Listing for ${flip.title} saved.`); }} /> : null}

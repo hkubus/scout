@@ -925,7 +925,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
         ) : null}
         {view === "flips" ? (
           <Suspense fallback={<div className="table-loading"><LoaderCircle size={18} className="spin" />Loading flips…</div>}>
-            <LazyFlipsPage onToast={notify} />
+            <LazyFlipsPage onToast={notify} watches={allWatches ?? data.watches} />
           </Suspense>
         ) : null}
         {view === "connectors" ? (

@@ -35,7 +35,8 @@ export function useWidth<T extends HTMLElement>(fallback = 640): [React.RefObjec
   return [ref, width];
 }
 
-const M = { top: 10, right: 10, bottom: 24, left: 50 };
+export const CHART_MARGIN = { top: 10, right: 10, bottom: 24, left: 50 };
+const M = CHART_MARGIN;
 
 type Active = { i: number; via: "pointer" | "key" } | null;
 
@@ -43,14 +44,16 @@ type Active = { i: number; via: "pointer" | "key" } | null;
  * Shared interaction: one focusable wrapper, pointer → nearest index, arrows → next index, and a
  * tooltip positioned in the wrapper's pixel space.
  */
-function useChartCursor(n: number, toIndex: (px: number, plotW: number) => number) {
+export function useChartCursor(n: number, toIndex: (px: number, plotW: number, py?: number, plotH?: number) => number, margin = M) {
   const [active, setActive] = useState<Active>(null);
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const px = e.clientX - rect.left - M.left;
-    const plotW = rect.width - M.left - M.right;
+    const px = e.clientX - rect.left - margin.left;
+    const py = e.clientY - rect.top - margin.top;
+    const plotW = rect.width - margin.left - margin.right;
+    const plotH = rect.height - margin.top - margin.bottom;
     if (px < -8 || px > plotW + 8) return setActive(null);
-    const i = toIndex(px, plotW);
+    const i = toIndex(px, plotW, py, plotH);
     if (i >= 0) setActive({ i, via: "pointer" });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -72,7 +75,7 @@ function useChartCursor(n: number, toIndex: (px: number, plotW: number) => numbe
   return { active, setActive, onPointerMove, onPointerLeave: () => setActive(null), onKeyDown, onBlur: () => setActive(null) };
 }
 
-function ChartShell({
+export function ChartShell({
   label,
   height,
   children,
@@ -123,15 +126,15 @@ function ChartShell({
 }
 
 /** Clamp a tooltip's anchor so a 200 px box stays inside the chart. */
-const tipLeft = (x: number, width: number) => Math.max(90, Math.min(width - 90, x));
+export const tipLeft = (x: number, width: number) => Math.max(90, Math.min(width - 90, x));
 
-function YGrid({ ticks, y, width, format }: { ticks: number[]; y: (v: number) => number; width: number; format: (n: number) => string }) {
+export function YGrid({ ticks, y, width, format, left = M.left, right = M.right }: { ticks: number[]; y: (v: number) => number; width: number; format: (n: number) => string; left?: number; right?: number }) {
   return (
     <g>
       {ticks.map((t) => (
         <g key={t}>
-          <line className="analytics-grid-line" x1={M.left} x2={width - M.right} y1={y(t)} y2={y(t)} />
-          <text className="analytics-axis-label" x={M.left - 8} y={y(t)} dy="0.32em" textAnchor="end" fontSize={10}>
+          <line className="analytics-grid-line" x1={left} x2={width - right} y1={y(t)} y2={y(t)} />
+          <text className="analytics-axis-label" x={left - 8} y={y(t)} dy="0.32em" textAnchor="end" fontSize={10}>
             {format(t)}
           </text>
         </g>
@@ -140,7 +143,7 @@ function YGrid({ ticks, y, width, format }: { ticks: number[]; y: (v: number) =>
   );
 }
 
-function XLabels({ labels, xs, height, all }: { labels: string[]; xs: number[]; height: number; all?: boolean }) {
+export function XLabels({ labels, xs, height, all }: { labels: string[]; xs: number[]; height: number; all?: boolean }) {
   const idx = all ? labels.map((_, i) => i) : xLabelIndices(labels.length);
   const last = labels.length - 1;
   return (
@@ -152,7 +155,7 @@ function XLabels({ labels, xs, height, all }: { labels: string[]; xs: number[]; 
           x={xs[i]}
           y={height - 6}
           fontSize={10}
-          textAnchor={all ? "middle" : i === 0 ? "start" : i === last ? "end" : "middle"}
+          textAnchor={all || last === 0 ? "middle" : i === 0 ? "start" : i === last ? "end" : "middle"}
         >
           {labels[i]}
         </text>
