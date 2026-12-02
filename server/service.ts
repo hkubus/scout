@@ -849,16 +849,16 @@ function parseListingKey(key: string): { marketplace: Marketplace; listingId: st
 }
 
 /**
- * Single OLX offers-API request over HTTP/2. OLX's CloudFront distribution
- * answers HTTP/1.1 API requests with `403 Request blocked` while the identical
- * request over HTTP/2 returns 200 (verified 2026-09-14 with curl
- * `--http1.1` vs default, and Node undici vs `node:http2`), so this bypasses
- * `fetch` (HTTP/1.1-only in undici) for the OLX path. A fresh session per
- * request keeps scan volumes simple; bodies are fully consumed before the
- * session closes, so no socket-diagnostic discard is needed. `node:http2`
- * adds no Accept-Encoding of its own, so the header is sent explicitly and the
- * body decoded here (see decodeOlxApiBody). `connectOptions` exists for tests
- * against a local TLS server.
+ * Single OLX offers-API request over HTTP/2 (capped at TLS 1.2). OLX's
+ * CloudFront distribution answers HTTP/1.1 API requests — and TLS 1.3
+ * handshakes on Node 26 — with `403 Request blocked`, while the identical
+ * request over HTTP/2 + TLS 1.2 returns 200, so this bypasses `fetch`
+ * (HTTP/1.1-only in undici) and caps `maxVersion: 'TLSv1.2'` by default. A
+ * fresh session per request keeps scan volumes simple; bodies are fully
+ * consumed before the session closes, so no socket-diagnostic discard is
+ * needed. `node:http2` adds no Accept-Encoding of its own, so the header is
+ * sent explicitly and the body decoded here (see decodeOlxApiBody).
+ * `connectOptions` exists for tests against a local TLS server.
  */
 export function fetchOlxApiSingleRequest(url: string, timeoutMs: number, connectOptions?: SecureClientSessionOptions): Promise<{ status: number; json: unknown; location: string | null }> {
   return new Promise((resolve, reject) => {
@@ -869,7 +869,7 @@ export function fetchOlxApiSingleRequest(url: string, timeoutMs: number, connect
       reject(new Error('Invalid URL'));
       return;
     }
-    const session = connectHttp2(`${parsed.protocol}//${parsed.host}`, connectOptions);
+    const session = connectHttp2(`${parsed.protocol}//${parsed.host}`, { maxVersion: 'TLSv1.2', ...connectOptions });
     let settled = false;
     const fail = (error: unknown) => {
       if (settled) return;

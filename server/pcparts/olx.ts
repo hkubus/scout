@@ -1,4 +1,8 @@
+import http from "node:http";
+import https from "node:https";
+import type { ConnectionOptions as TlsConnectionOptions } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
+import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import { config } from "./index";
 import { log } from "./log";
 
@@ -93,6 +97,167 @@ export class OlxError extends Error {
 }
 
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
+
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+/**
+ * Shared TLS 1.2 agent for OLX API requests. Node 26 defaults to TLS 1.3 (with OpenSSL 3.5+
+ * post-quantum key shares), which OLX's CloudFront WAF rejects with an immediate 403; capping
+ * the handshake at TLS 1.2 restores 200 OK while keeping single-connection keep-alive.
+ */
+const olxHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 1,
+  maxFreeSockets: 1,
+  maxVersion: "TLSv1.2",
+});
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function decodeBody(raw: Buffer, encoding: string | null): Buffer {
+  if (!raw.length || !encoding) return raw;
+  const kind = encoding.trim().toLowerCase();
+  if (kind === "gzip" || kind === "x-gzip") return gunzipSync(raw);
+  if (kind === "br") return brotliDecompressSync(raw);
+  if (kind === "deflate") {
+    try {
+      return inflateSync(raw);
+    } catch {
+      return inflateRawSync(raw);
+    }
+  }
+  return raw;
+}
+
+/**
+ * Minimal `fetch`-compatible HTTPS/HTTP transport constrained to `maxVersion: "TLSv1.2"`.
+ * Accepts optional `tlsOptions` (e.g. `{ ca }`) for tests against a local HTTPS server.
+ */
+export function createTls12Fetcher(tlsOptions?: TlsConnectionOptions): Fetcher {
+  const sendOnce = (url: string, reqHeaders: Record<string, string>, signal?: AbortSignal) =>
+    new Promise<{ status: number; statusText: string; headers: Headers; body: Buffer }>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortReason(signal));
+        return;
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      const isHttps = parsed.protocol === "https:";
+      if (!isHttps && parsed.protocol !== "http:") {
+        reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
+        return;
+      }
+
+      let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finishResolve = (val: { status: number; statusText: string; headers: Headers; body: Buffer }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const req = isHttps
+        ? https.request(parsed, {
+            method: "GET",
+            headers: reqHeaders,
+            ...(tlsOptions
+              ? { agent: false, ...tlsOptions, maxVersion: tlsOptions.maxVersion ?? "TLSv1.2" }
+              : { agent: olxHttpsAgent, maxVersion: "TLSv1.2" }),
+          })
+        : http.request(parsed, { method: "GET", headers: reqHeaders });
+
+      const onAbort = () => {
+        req.destroy();
+        finishReject(abortReason(signal!));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      req.on("error", (err) => {
+        finishReject(signal?.aborted ? abortReason(signal) : err);
+      });
+
+      req.on("response", (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("error", (err) => {
+          finishReject(signal?.aborted ? abortReason(signal) : err);
+        });
+        res.on("aborted", () => {
+          finishReject(signal?.aborted ? abortReason(signal) : new Error("response aborted"));
+        });
+        res.on("end", () => {
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) headers.append(k, item);
+            } else {
+              headers.set(k, v);
+            }
+          }
+          finishResolve({
+            status: res.statusCode ?? 0,
+            statusText: res.statusMessage ?? "",
+            headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      });
+
+      req.end();
+    });
+
+  return async (url: string, init?: RequestInit): Promise<Response> => {
+    const reqHeaders: Record<string, string> = {};
+    if (init?.headers) {
+      for (const [k, v] of new Headers(init.headers).entries()) reqHeaders[k] = v;
+    }
+    if (!("accept-encoding" in reqHeaders)) reqHeaders["accept-encoding"] = "gzip, deflate, br";
+
+    const signal = init?.signal ?? undefined;
+    let currentUrl = url;
+    for (let hop = 0; ; hop++) {
+      const res = await sendOnce(currentUrl, reqHeaders, signal);
+      const location = res.headers.get("location");
+      if (REDIRECT_STATUSES.has(res.status) && location && hop < MAX_REDIRECTS) {
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      const encoding = res.headers.get("content-encoding");
+      const decoded = encoding ? decodeBody(res.body, encoding) : res.body;
+      if (encoding) {
+        res.headers.delete("content-encoding");
+        res.headers.delete("content-length");
+      }
+      if (NULL_BODY_STATUSES.has(res.status)) {
+        return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+      }
+      return new Response(new Uint8Array(decoded), { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+  };
+}
+
+const defaultFetcher: Fetcher = createTls12Fetcher();
 
 /** The worker is stopping (SIGTERM): not an OLX failure, so nothing retries it or counts it. */
 export class StopRequested extends Error {
@@ -243,7 +408,7 @@ export class OlxClient {
       this.opts.signal?.addEventListener("abort", onStop, { once: true });
       try {
         const init: RequestInit = { headers: HEADERS, signal: request.signal };
-        const res = await (this.opts.fetcher ?? fetch)(url, init);
+        const res = await (this.opts.fetcher ?? defaultFetcher)(url, init);
         status = res.status;
         body = await res.text();
         if (res.ok) {

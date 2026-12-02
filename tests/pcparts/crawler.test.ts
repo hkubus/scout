@@ -1,4 +1,12 @@
 import "./support/env";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TLSSocket } from "node:tls";
+import { gzipSync } from "node:zlib";
 import { describe, mock, test } from "node:test";
 import { expect } from "./support/expect";
 import { openDb, readEpoch, schema } from "../../server/pcparts";
@@ -22,7 +30,7 @@ import {
 } from "../../server/pcparts/crawler";
 import { recoverRunningSweeps } from "../../server/pcparts/daemon";
 import { getLogLevel, setLogLevel } from "../../server/pcparts/log";
-import { MAX_SLICE, OlxClient, OlxError, PAGE_LIMIT, StopRequested, type OlxOffer } from "../../server/pcparts/olx";
+import { MAX_SLICE, OlxClient, OlxError, PAGE_LIMIT, StopRequested, createTls12Fetcher, type OlxOffer } from "../../server/pcparts/olx";
 
 function offer(id: number, price: number | null, categoryId = 2184, extra: Partial<OlxOffer> = {}): OlxOffer {
   return {
@@ -624,6 +632,62 @@ describe("OLX client robustness", () => {
     });
     await client.offers({ category_id: 2184 });
     expect(n).toBe(2);
+  });
+
+  test("TLS 1.2 fetcher caps TLS version at TLSv1.2, decodes gzip, honours Retry-After, and aborts cleanly", async (t) => {
+    let cert: { key: Buffer; cert: Buffer } | null = null;
+    const dir = mkdtempSync(join(tmpdir(), "scout-olx-tls12-"));
+    try {
+      execFileSync(
+        "openssl",
+        ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem")],
+        { stdio: "ignore" },
+      );
+      cert = { key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")) };
+    } catch {
+      t.skip("openssl unavailable");
+      return;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const protocols: Array<string | null> = [];
+    let attempt = 0;
+    const hung: import("node:http").ServerResponse[] = [];
+    const server = https.createServer({ key: cert.key, cert: cert.cert }, (req, res) => {
+      protocols.push((req.socket as TLSSocket).getProtocol());
+      if (req.url === "/hang") {
+        hung.push(res);
+        return;
+      }
+      attempt++;
+      if (attempt === 1) {
+        res.writeHead(429, { "Retry-After": "3" });
+        res.end("slow down");
+        return;
+      }
+      const payload = gzipSync(Buffer.from(JSON.stringify({ data: [], metadata: { total_elements: 0, visible_total_count: 0 } })));
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(payload);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `https://localhost:${(server.address() as AddressInfo).port}`;
+    try {
+      const slept: number[] = [];
+      const fetcher = createTls12Fetcher({ ca: cert.cert });
+      const client = new OlxClient({ delayMs: 0, blockBackoffMs: 500, sleep: async (ms) => void slept.push(ms), fetcher });
+      const data = await client.getJson<{ data: unknown[]; metadata: { visible_total_count: number } }>(`${origin}/api/v1/offers/`);
+      expect(data.metadata.visible_total_count).toBe(0);
+      expect(slept).toContain(3000);
+      expect(protocols).toEqual(["TLSv1.2", "TLSv1.2"]);
+
+      // Timeout aborts the in-flight HTTPS request cleanly.
+      const fastFail = new OlxClient({ delayMs: 0, maxRetries: 0, timeoutMs: 30, fetcher });
+      await expect(fastFail.getJson(`${origin}/hang`)).rejects.toThrow(/timeout after 30ms/);
+      for (const r of hung) r.destroy();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

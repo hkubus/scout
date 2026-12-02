@@ -532,6 +532,22 @@ function toSource(r: ReuseRow): ReuseSource {
 }
 
 /**
+ * Whether a catalog-subcat classification would itself be queued by `pendingListings` against
+ * `version` (unmatched or low-confidence under an older catalog). Reusing such a row would copy
+ * its stale `catalogVersion` onto the target listing, leaving it right back in `pendingListings`
+ * on the next batch — an infinite zero-cost reuse loop.
+ */
+export function isCatalogStale(
+  src: Pick<ReuseSource, "subcat" | "catalogVersion" | "productKey" | "productConf" | "notSaleProb" | "bundleProb">,
+  version: string = catalogVersion(),
+): boolean {
+  if (src.subcat !== "gpu" && src.subcat !== "cpu") return false;
+  if (src.catalogVersion === version) return false;
+  if ((src.notSaleProb ?? 0) >= config.excludeProb || (src.bundleProb ?? 0) >= config.excludeProb) return false;
+  return src.productKey === null || (src.productConf !== null && src.productConf < config.confThreshold);
+}
+
+/**
  * In-memory index from repost fingerprint to the classification that already covers it.
  * Refreshed incrementally: the first load reads every listing's text once (~1 s for 44 k rows),
  * later calls only read rows added since. Raw Jev answers stay in the database and are read
@@ -545,6 +561,7 @@ export class RepostIndex {
 
   /** Load classifications added since the last refresh. Returns how many rows were read. */
   refresh(): number {
+    const version = catalogVersion();
     const rows = this.db.$client
       .query<ReuseRow, [number]>(`SELECT ${REUSE_COLUMNS}, l.title, l.description FROM classifications c
         JOIN listings l ON l.id = c.listing_id
@@ -554,8 +571,13 @@ export class RepostIndex {
       this.lastId = Math.max(this.lastId, r.id);
       if (!JEV_SUBCATS.includes(r.subcat)) continue;
       const key = repostKey(r.title, r.description);
-      if (!key || this.byKey.has(key)) continue; // keep the oldest (stable across runs)
-      this.byKey.set(key, toSource(r));
+      if (!key) continue;
+      const src = toSource(r);
+      if (isCatalogStale(src, version)) continue;
+      const existing = this.byKey.get(key);
+      // Keep the oldest non-stale source (stable across runs), but replace one that became stale after a catalog update.
+      if (existing && !isCatalogStale(existing, version)) continue;
+      this.byKey.set(key, src);
     }
     return rows.length;
   }
@@ -564,7 +586,9 @@ export class RepostIndex {
   add(l: ClassifyListing, row: NewClassification, classificationId: number): void {
     if (!JEV_SUBCATS.includes(l.subcat)) return;
     const key = repostKey(l.title, l.description);
-    if (!key || this.byKey.has(key)) return;
+    if (!key) return;
+    const existing = this.byKey.get(key);
+    if (existing && !isCatalogStale(existing, row.catalogVersion)) return;
     this.byKey.set(key, {
       classificationId,
       listingId: l.id,
@@ -602,11 +626,12 @@ export function repostIndex(db: DB): RepostIndex {
 }
 
 /** The classification `l` may copy, if its text was already classified and the price still fits. */
-export function reuseSource(index: RepostIndex, l: ClassifyListing): ReuseSource | undefined {
+export function reuseSource(index: RepostIndex, l: ClassifyListing, version: string = catalogVersion()): ReuseSource | undefined {
   const key = repostKey(l.title, l.description);
   if (!key) return undefined;
   const src = index.byKey.get(key);
   if (!src || src.listingId === l.id || src.subcat !== l.subcat) return undefined;
+  if (isCatalogStale(src, version)) return undefined;
   return priceCompatible(src.priceValue, l.priceValue) ? src : undefined;
 }
 

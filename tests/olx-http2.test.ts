@@ -6,6 +6,7 @@ import { createSecureServer, type Http2SecureServer, type IncomingHttpHeaders, t
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { TLSSocket } from 'node:tls';
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 import { decodeOlxApiBody, fetchOlxApiSingleRequest } from '../server/service';
 
@@ -38,12 +39,14 @@ async function withServer(handler: (stream: ServerHttp2Stream, headers: Incoming
   }
 }
 
-test('OLX offers-API request sends accept-encoding and decodes gzip, deflate, br and identity bodies', { skip: certificate ? false : 'openssl unavailable' }, async () => {
+test('OLX offers-API request sends accept-encoding, negotiates TLSv1.2, and decodes gzip, deflate, br and identity bodies', { skip: certificate ? false : 'openssl unavailable' }, async () => {
   const encoded: Record<string, Buffer> = { gzip: gzipSync(body), deflate: deflateSync(body), br: brotliCompressSync(body), identity: body };
   const seen: string[] = [];
+  const protocols: Array<string | null> = [];
   let encoding = 'identity';
   await withServer((stream, headers) => {
     seen.push(String(headers['accept-encoding'] ?? ''));
+    protocols.push((stream.session?.socket as TLSSocket | undefined)?.getProtocol() ?? null);
     stream.respond({ ':status': 200, 'content-type': 'application/json', ...(encoding === 'identity' ? {} : { 'content-encoding': encoding }) });
     stream.end(encoded[encoding]);
   }, async (origin, ca) => {
@@ -54,6 +57,7 @@ test('OLX offers-API request sends accept-encoding and decodes gzip, deflate, br
     }
   });
   assert.deepEqual(seen, Array(4).fill('gzip, deflate, br'));
+  assert.deepEqual(protocols, Array(4).fill('TLSv1.2'));
 });
 
 test('OLX offers-API request fails closed to json=null on corrupt or oversized compressed bodies', { skip: certificate ? false : 'openssl unavailable' }, async () => {

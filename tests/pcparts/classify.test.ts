@@ -1,9 +1,10 @@
 import "./support/env";
-import { afterEach, describe, test } from "node:test";
+import { afterEach, describe, mock, test } from "node:test";
 import { expect } from "./support/expect";
 import { eq } from "drizzle-orm";
-import { SUBCAT_BY_SLUG, openDb, readEpoch, schema } from "../../server/pcparts";
+import { SUBCAT_BY_SLUG, catalogChangedAt, catalogVersion, openDb, readEpoch, schema } from "../../server/pcparts";
 import {
+  CATALOG_SETTLE_MS,
   MODEL_DESC_LIMIT,
   RepostIndex,
   buildStateText,
@@ -13,12 +14,14 @@ import {
   cleanDescription,
   commonQuestions,
   interpret,
+  isCatalogStale,
   olxStateGroup,
   partitionReposts,
   pendingListings,
   photoRetryKeys,
   productQuestion,
   priceCompatible,
+  repostIndex,
   repostKey,
   reuseSource,
   setDecideFn,
@@ -504,6 +507,98 @@ describe("classifyListing / classifyPending with a stubbed Jev", () => {
     expect(reuseCalls[0]!.cost).toBe(0);
     // no extra spend: the daily budget is unchanged
     expect(spentToday(db)).toBeCloseTo(0.0001, 6);
+  });
+
+  test("stale-catalog repost duplicates are reclassified once and leave pendingListings instead of looping", async () => {
+    const db = openDb(":memory:");
+    const settledNow = catalogChangedAt() + CATALOG_SETTLE_MS + 60_000;
+    const nowSpy = mock.method(Date, "now", () => settledNow);
+    try {
+      // Listing 1 is already sold (so not pending) with a stale catalog_version and unidentified product.
+      // Listings 2 and 3 are active repost duplicates of listing 1 (also on the stale catalog_version).
+      // Listings 4 (sold) and 5 (active) cover the low-confidence title_match case (needsReview=false, productConf < threshold).
+      db.insert(schema.listings)
+        .values([
+          row(1, { status: "sold" }),
+          row(2, { priceValue: 1550 }),
+          row(3, { priceValue: 1600 }),
+          row(4, { status: "sold", title: "Karta graficzna RTX 4070 Super 12GB", description: "Sprzedam, stan idealny, używana krótko." }),
+          row(5, { title: "Karta graficzna RTX 4070 Super 12GB", description: "Sprzedam, stan idealny, używana krótko." }),
+        ] as never)
+        .run();
+      db.insert(schema.classifications)
+        .values([
+          { listingId: 1, model: "m", catalogVersion: "stale-v0", contentHash: "h1", productKey: null, productConf: 0.9, productNote: "none", needsReview: true },
+          { listingId: 2, model: "m", catalogVersion: "stale-v0", contentHash: "h2", productKey: null, productConf: 0.9, productNote: "none", needsReview: true },
+          { listingId: 3, model: "m", catalogVersion: "stale-v0", contentHash: "h3", productKey: null, productConf: 0.9, productNote: "none", needsReview: true },
+          { listingId: 4, model: "m", catalogVersion: "stale-v0", contentHash: "h4", productKey: "gpu:rtx-4070-super", productConf: 0.4, productNote: "title_match", needsReview: false },
+          { listingId: 5, model: "m", catalogVersion: "stale-v0", contentHash: "h5", productKey: "gpu:rtx-4070-super", productConf: 0.4, productNote: "title_match", needsReview: false },
+        ] as never)
+        .run();
+
+      // Simulate a long-lived process whose RepostIndex already cached the stale v0 entries before the catalog changed.
+      const idx = repostIndex(db);
+      const staleKey1 = repostKey("Karta graficzna RTX 3080 10GB", "Sprzedam, stan bardzo dobry, gwarancja 6 miesięcy.")!;
+      idx.byKey.set(staleKey1, {
+        classificationId: 1,
+        listingId: 1,
+        subcat: "gpu",
+        priceValue: 1500,
+        model: "m",
+        catalogVersion: "stale-v0",
+        usedPhotos: false,
+        productKey: null,
+        productConf: 0.9,
+        productNote: "none",
+        condition: "used_working",
+        conditionConf: 0.95,
+        notSaleProb: 0.02,
+        bundleProb: 0.05,
+        quantity: 1,
+        quantityConf: 0.95,
+        warrantyProb: 0.5,
+        attrs: "{}",
+        needsReview: true,
+      });
+
+      expect(pendingListings(db).map((l) => l.id).sort((a, b) => a - b)).toEqual([2, 3, 5]);
+
+      // Even if Jev still answers "none", the new classification has the current catalogVersion and must leave pendingListings.
+      const calls = stub(() => response({ ...answers, product: choice("none", 0.9) }));
+      const first = await classifyPending(db, { concurrency: 1, costEstimateUsd: 0.0002 });
+      expect(calls).toHaveLength(2); // one call for {2, 3} + one call for {5}; listing 3 reuses listing 2's fresh result
+      expect(first).toMatchObject({ processed: 3, reused: 1, failed: 0 });
+
+      const currentVer = catalogVersion();
+      for (const id of [2, 3, 5]) {
+        const cur = db
+          .select()
+          .from(schema.classifications)
+          .all()
+          .find((c) => c.listingId === id && c.isCurrent);
+        expect(cur?.catalogVersion).toBe(currentVer);
+      }
+
+      expect(pendingListings(db)).toEqual([]);
+
+      // Running classifyPending again is a no-op (no infinite reuse loop).
+      const second = await classifyPending(db, { concurrency: 1, costEstimateUsd: 0.0002 });
+      expect(second).toMatchObject({ processed: 0, reused: 0, failed: 0 });
+      expect(calls).toHaveLength(2);
+    } finally {
+      nowSpy.mock.restore();
+    }
+  });
+
+  test("isCatalogStale mirrors pendingListings catalog-staleness rules", () => {
+    const baseSrc = { subcat: "gpu", catalogVersion: "old", productKey: null, productConf: 0.9, notSaleProb: 0.02, bundleProb: 0.05 };
+    expect(isCatalogStale(baseSrc, "new")).toBe(true);
+    expect(isCatalogStale({ ...baseSrc, catalogVersion: "new" }, "new")).toBe(false);
+    expect(isCatalogStale({ ...baseSrc, subcat: "ram" }, "new")).toBe(false);
+    expect(isCatalogStale({ ...baseSrc, productKey: "gpu:rtx-3080-10gb", productConf: 0.95 }, "new")).toBe(false);
+    expect(isCatalogStale({ ...baseSrc, productKey: "gpu:rtx-3080-10gb", productConf: 0.5 }, "new")).toBe(true);
+    expect(isCatalogStale({ ...baseSrc, notSaleProb: 0.9 }, "new")).toBe(false);
+    expect(isCatalogStale({ ...baseSrc, bundleProb: 0.9 }, "new")).toBe(false);
   });
 
   test("the data epoch moves every EPOCH_EVERY_CLASSIFICATIONS listings and at the end of the batch", async () => {
