@@ -357,7 +357,9 @@ export default function ListingDetailDrawer({
                 <label className="field-label" title={resaleFee ? `Seller fee ${formatPln(Math.round(resaleFee))}` : "No seller fee"}>Sell on<select value={sellOn} onChange={(event) => setSellOn(event.target.value as FlipChannel)}>{FLIP_CHANNELS.map((channel) => <option key={channel}>{channel}</option>)}</select></label>
                 {marketSuggested ? (
                   <div className="flip-market-card-actions">
-                    <span className="drawer-muted">OLX PC-parts:</span>
+                    <span className="drawer-muted" title={marketSuggested.basisLabel}>
+                      OLX PC-parts ({marketSuggested.typicalSource === "probable-sale-band" ? "probable sale" : "asking"}):
+                    </span>
                     <button type="button" className="outline-button flip-market-chip" onClick={() => { setResaleTouched(true); setResalePrice(String(marketSuggested.resalePrice)); }}>
                       Est. resale {formatPln(marketSuggested.resalePrice)}
                     </button>

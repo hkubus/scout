@@ -460,8 +460,8 @@ function SearchMarketReferenceBanner({ reference }: { reference: ExternalPriceFi
           {asOfDay ? <small>as of {asOfDay}</small> : null}
         </div>
         {reference.url ? (
-          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="panel-link">
-            PC parts view <ExternalLink size={12} />
+          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">
+            PC parts view <ExternalLink size={11} aria-hidden="true" />
           </a>
         ) : null}
       </div>
@@ -610,10 +610,11 @@ function SearchMarketDelta({ listing, marketReference }: { listing: Listing; mar
   if (!delta || !marketReference || marketReference.typicalPrice === null) return null;
   const toneClass = delta.tone === "strong" ? "discount-cell--4" : delta.tone === "below" ? "discount-cell--low" : "discount-cell--none";
   const diffText = `${delta.diffPln > 0 ? "+" : delta.diffPln < 0 ? "−" : ""}${Math.abs(delta.diffPln).toLocaleString("pl-PL")} zł`;
+  const basisWord = marketReference.typicalSource === "probable-sale-band" ? "probable sale" : "OLX ask";
   const title = `${marketReference.name} · ${diffText} (${delta.positionLabel}) vs OLX PC-parts ${marketReference.basis} median ${formatPln(marketReference.typicalPrice)} (${marketReference.samples} samples).`;
   return (
     <span className="search-deal search-market-delta" title={title}>
-      <strong className={`discount-cell ${toneClass}`}>{delta.percentText}</strong> vs OLX market
+      <strong className={`discount-cell ${toneClass}`}>{delta.percentText}</strong> vs {basisWord}
     </span>
   );
 }

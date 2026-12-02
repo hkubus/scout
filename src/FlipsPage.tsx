@@ -216,8 +216,8 @@ function FlipMarketRefCard({
           <strong>{reference.name}</strong>
         </div>
         {reference.url ? (
-          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="panel-link">
-            PC parts <ExternalLink size={12} />
+          <a href={reference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">
+            PC parts <ExternalLink size={11} aria-hidden="true" />
           </a>
         ) : null}
       </div>
@@ -1119,26 +1119,63 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
                         <span data-label="Sold">{formatZl(flip.salePrice!)}<small>{formatDay(flip.soldOn)} · {flip.saleChannel}{flip.saleFee ? ` · fee ${formatZl(flip.saleFee)}` : ""}</small></span>
                       ) : marketSuggested || userAsk !== null ? (
                         <span data-label="Market / Ask">
-                          {marketSuggested ? (
-                            <>
-                              <span>
-                                {formatZl(marketSuggested.medianPrice)}{" "}
+                          {marketSuggested ? (() => {
+                            const isProbableSale = marketSuggested.typicalSource === "probable-sale-band";
+                            const basisTooltip = isProbableSale
+                              ? "Probable-sale band (last asking price of listings that disappeared, not confirmed sales)"
+                              : "Active OLX asking prices, not completed sales";
+                            const sampleUnit = isProbableSale
+                              ? (marketSuggested.samples === 1 ? "probable sale" : "probable sales")
+                              : (marketSuggested.samples === 1 ? "listing" : "listings");
+                            const priceTooltip = `${flip.marketReference?.name ?? "OLX PC-parts"} · OLX PC-parts ${isProbableSale ? "probable-sale median" : "asking median"} (${marketSuggested.samples} ${sampleUnit})${flip.marketReference?.url ? " — open in PC parts tracker" : ""}`;
+                            const hasRange = marketSuggested.p25Price !== null && marketSuggested.p75Price !== null;
+                            const fallbackSampleBasis = isProbableSale
+                              ? `${marketSuggested.samples} ${marketSuggested.samples === 1 ? "probable sale" : "probable sales"}`
+                              : `${marketSuggested.samples} ${marketSuggested.samples === 1 ? "active ask" : "active asks"}`;
+                            return (
+                              <>
                                 {flip.marketReference?.url ? (
-                                  <a href={flip.marketReference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">OLX PC-parts</a>
+                                  <a
+                                    href={flip.marketReference.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flip-market-price-link"
+                                    title={priceTooltip}
+                                  >
+                                    {formatZl(marketSuggested.medianPrice)}
+                                    <ExternalLink size={11} aria-hidden="true" />
+                                  </a>
                                 ) : (
-                                  <small>OLX PC-parts</small>
+                                  <span className="flip-market-price" title={priceTooltip}>
+                                    {formatZl(marketSuggested.medianPrice)}
+                                  </span>
                                 )}
-                              </span>
-                              <small>
-                                {marketSuggested.p25Price !== null && marketSuggested.p75Price !== null
-                                  ? `p25–p75 ${marketSuggested.p25Price.toLocaleString("pl-PL")}–${formatZl(marketSuggested.p75Price)}`
-                                  : `${marketSuggested.samples} samples`}
-                                {userAsk !== null ? ` · Ask ${formatZl(userAsk)}` : ""}
-                              </small>
-                            </>
-                          ) : (
+                                <small>
+                                  {hasRange ? (
+                                    <>
+                                      {`p25–p75 ${marketSuggested.p25Price!.toLocaleString("pl-PL")}–${formatZl(marketSuggested.p75Price!)} · `}
+                                      <span
+                                        className={`flip-market-basis${isProbableSale ? " flip-market-basis--probable" : ""}`}
+                                        title={basisTooltip}
+                                      >
+                                        {isProbableSale ? "probable sale" : "ask"}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span
+                                      className={`flip-market-basis${isProbableSale ? " flip-market-basis--probable" : ""}`}
+                                      title={basisTooltip}
+                                    >
+                                      {fallbackSampleBasis}
+                                    </span>
+                                  )}
+                                  {userAsk !== null ? ` · Your ask ${formatZl(userAsk)}` : ""}
+                                </small>
+                              </>
+                            );
+                          })() : (
                             <>
-                              <span>Ask {formatZl(userAsk!)}</span>
+                              <span className="flip-market-price">Ask {formatZl(userAsk!)}</span>
                               <small>your listing</small>
                             </>
                           )}
@@ -1157,7 +1194,7 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
                             ~{projection.net >= 0 ? "+" : "−"}{formatZl(Math.abs(projection.net))}
                           </strong>
                           <small>
-                            {projection.source === "user-ask" ? "at ask" : "OLX PC-parts"}
+                            {projection.source === "user-ask" ? "at ask" : "at market"}
                             {projection.marginPercent !== null ? ` · ${projection.marginPercent}%` : ""}
                           </small>
                         </span>
@@ -1220,18 +1257,38 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
                     <span data-label="Est. resale">
                       <strong>{formatZl(opp.resaleBasis.resalePrice)}</strong>
                       <small>
-                        {opp.resaleBasis.source === "pcparts-market" ? (
-                          <>
-                            <span className="search-market-badge">OLX PC-parts</span>{" "}
-                            {opp.marketReference?.url ? (
-                              <a href={opp.marketReference.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">
-                                {opp.marketReference.name}
-                              </a>
-                            ) : (
-                              opp.resaleBasis.label
-                            )}
-                          </>
-                        ) : (
+                        {opp.resaleBasis.source === "pcparts-market" ? (() => {
+                          const isProbableSale = opp.marketReference?.typicalSource === "probable-sale-band";
+                          const basisText = isProbableSale ? "probable sale" : "88% ask";
+                          const basisTooltip = isProbableSale
+                            ? `${opp.resaleBasis.label} — last asking price of listings that disappeared`
+                            : `${opp.resaleBasis.label} — active OLX asking prices`;
+                          return (
+                            <>
+                              {opp.marketReference?.url ? (
+                                <a
+                                  href={opp.marketReference.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="flip-market-link"
+                                  title={`${opp.marketReference.name} · ${opp.resaleBasis.label} — open in PC parts tracker`}
+                                >
+                                  {opp.marketReference.name}
+                                  <ExternalLink size={10} aria-hidden="true" />
+                                </a>
+                              ) : (
+                                <span>{opp.marketReference?.name ?? "OLX PC-parts"}</span>
+                              )}
+                              {" · "}
+                              <span
+                                className={`flip-market-basis${isProbableSale ? " flip-market-basis--probable" : ""}`}
+                                title={basisTooltip}
+                              >
+                                {basisText}
+                              </span>
+                            </>
+                          );
+                        })() : (
                           opp.resaleBasis.label
                         )}
                       </small>

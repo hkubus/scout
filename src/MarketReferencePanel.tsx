@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ExternalLink } from "lucide-react";
 import { api } from "./api";
 import { marketCaveats } from "./pcpartsPricing";
 import type { ExternalPriceFigure, ExternalPriceResponse, Listing } from "./types";
@@ -85,8 +86,8 @@ export function MarketReferenceView({
       ) : null}
       {ext.url ? (
         <p className="drawer-section-copy">
-          <a href={ext.url} target="_blank" rel="noopener noreferrer">
-            Open in PC parts tracker
+          <a href={ext.url} target="_blank" rel="noopener noreferrer" className="flip-market-link">
+            Open in PC parts tracker <ExternalLink size={11} aria-hidden="true" />
           </a>
         </p>
       ) : null}
