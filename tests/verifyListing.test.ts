@@ -427,3 +427,63 @@ test('a scan does not take the verdict of a tool check running in another watch 
     context.close();
   }
 });
+
+test('stale v3 cached rejection is invalidated by v4 input hash and re-verified without suppressing a clean blister CPU', async () => {
+  const restore = aiEnv();
+  const context = fixture();
+  try {
+    seedWatch(context.db, 'cpu-watch', { query: 'Ryzen 7 7800X3D' });
+    seedListing(context.db, 'OLX', '1116400532', {
+      title: 'AMD Ryzen 7 7800X3D',
+      price: 800,
+      watchId: 'cpu-watch',
+      link: { typical_pln: 1199.5, deal_strength: 5, deal_label: 'Exceptional', typical_source: 'own-history', qualifies: 1 },
+    });
+    const description = 'Procesor sprawny, w blistrze, bez oryginalnego pudełka i bez gwarancji.';
+    serveOlx(context.state, [olxOffer('1116400532', 'AMD Ryzen 7 7800X3D', 800, description)]);
+
+    // Simulate a stale v3 cached rejection written before the prompt/cache bump.
+    const staleV3Hash = 'stale-v3-hash-before-prompt-fix';
+    const now = new Date().toISOString();
+    const staleJson = JSON.stringify({
+      decision: 'reject',
+      confidence: 0.95,
+      summary: 'Jev was unsure; vision tiebreak. Vision saw 3 photo(s).',
+      issues: ['text discloses no original box and no warranty'],
+      evidence: [],
+    });
+    context.db.prepare(`UPDATE listings
+      SET ai_description_verification_status = 'reject',
+          ai_description_verification_json = ?,
+          ai_description_verification_input_hash = ?,
+          ai_description_verification_model = '~typesafe/jev-latest',
+          ai_description_verification_at = ?
+      WHERE marketplace = 'OLX' AND listing_id = '1116400532'`).run(staleJson, staleV3Hash, now);
+    const listingRow = context.db.prepare("SELECT id FROM listings WHERE marketplace = 'OLX' AND listing_id = '1116400532'").get() as { id: number };
+    context.db.prepare(`INSERT INTO listing_detail_snapshots
+      (listing_id, marketplace, external_listing_id, title, price_pln, url, condition, location, description, state_hash, verification_status, verification_input_hash, captured_at)
+      VALUES (?, 'OLX', '1116400532', 'AMD Ryzen 7 7800X3D', 800, ?, 'Używane', 'Warszawa', ?, 'stale-state-hash', 'reject', ?, ?)`).run(
+      listingRow.id, 'https://www.olx.pl/d/oferta/ps5-CID99-ID1116400532.html', description, staleV3Hash, now,
+    );
+    context.db.prepare(`INSERT INTO description_verification_cache (input_hash, model, scope, status, verification_json, checked_at)
+      VALUES (?, '~typesafe/jev-latest', 'OLX:1116400532', 'reject', ?, ?)`).run(staleV3Hash, staleJson, now);
+
+    // Before re-verification, hasFreshDescriptionVerification sees the stale v3 hash and refuses to skip.
+    const candidate = scanCandidate(context.db, 'OLX', '1116400532', 'cpu-watch');
+    assert.equal((context.service as any).hasFreshDescriptionVerification(candidate), false);
+
+    // Re-verification runs Jev -> unsure -> vision tiebreak -> pass (no box/warranty is not a reject).
+    context.state.jev = async () => ({ decision: 'unknown', confidence: 0.4, unsure: true });
+    context.state.vision = async () => ({ decision: 'pass', confidence: 0.92, issues: [], imagesSeen: 3 });
+
+    const verified = await context.service.verifyListingForAgent('OLX:1116400532');
+    assert.equal(verified.reused, false);
+    assert.equal(verified.status, 'pass');
+    assert.equal(context.calls.vision.length, 1);
+    assert.deepEqual(dealsForAgent(context.service).deals.map((deal) => deal.id), ['OLX:1116400532']);
+    assert.equal((context.service as any).hasFreshDescriptionVerification(candidate), true);
+  } finally {
+    restore();
+    context.close();
+  }
+});

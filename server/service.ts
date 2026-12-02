@@ -2697,13 +2697,7 @@ export class ScoutService {
     const jevLive = this.jevLiveConfig();
     const apiKey = jevLive ? jevLive.apiKey : config.apiKey;
     if (!apiKey) return false;
-    const { listing } = candidate;
-    const verdict = this.freshStoredVerdict(listing, jevLive ? jevLive.jevModel : config.model);
-    if (!verdict) return false;
-    return Boolean(this.stmt(`SELECT 1 AS found FROM listing_detail_snapshots
-      WHERE listing_id = ? AND title = ? AND price_pln = ? AND url = ? AND condition IS ? AND location IS ? LIMIT 1`).get(
-      verdict.id, listing.title, listing.price, listing.url, listing.condition ?? null, listing.location ?? null,
-    ));
+    return this.storedVerdictIsCurrent(candidate, jevLive ? jevLive.jevModel : config.model);
   }
 
   /**

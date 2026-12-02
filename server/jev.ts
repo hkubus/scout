@@ -20,7 +20,7 @@ export const JEV_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
 export const DEFAULT_JEV_MODEL = '~typesafe/jev-latest';
 
 const JEV_RELEVANCE_SESSION_ID = 'scout:jev-relevance:v2';
-const JEV_VERIFICATION_SESSION_ID = 'scout:jev-verification:v2';
+const JEV_VERIFICATION_SESSION_ID = 'scout:jev-verification:v3';
 const JEV_TERM_MATCH_SESSION_ID = 'scout:jev-term-match:v1';
 const JEV_NEGOTIABILITY_SESSION_ID = 'scout:jev-negotiability:v1';
 const JEV_CONDITION_SESSION_ID = 'scout:jev-condition:v1';
@@ -400,10 +400,10 @@ export async function verifyListingDescriptionWithJev(
       ...checkQuestions(checks, 'watch.checks'),
       verification: {
         type: 'choice',
-        instructions: 'Given `listing.title`, `listing.condition`, `listing.description`, and the sought item named by `watch.query`, is this second-hand listing safe to surface as a very strong or exceptional deal? Judge the stated condition, not the description length: marketplace descriptions are often one line, and a short but explicit statement that the item works is enough evidence. Read any language and tolerate missing diacritics or misspellings (e.g. Polish `sprawny`, `w pelni sprawny`, `dziala bez zarzutu`; Romanian `perfect functional`, `functioneaza perfect`; German `voll funktionsfähig`). Pickup, shipping, payment, or thank-you lines are neutral and neither add nor remove evidence.',
+        instructions: 'Given `listing.title`, `listing.condition`, `listing.description`, and the sought item named by `watch.query`, is this second-hand listing safe to surface as a very strong or exceptional deal? Judge the stated condition, not the description length: marketplace descriptions are often one line, and a short but explicit statement that the item works is enough evidence. Read any language and tolerate missing diacritics or misspellings (e.g. Polish `sprawny`, `w pelni sprawny`, `dziala bez zarzutu`; Romanian `perfect functional`, `functioneaza perfect`; German `voll funktionsfähig`). Pickup, shipping, payment, or thank-you lines are neutral and neither add nor remove evidence. Missing original box, retail packaging, receipt, invoice, proof of purchase, or warranty on second-hand, OEM, or tray hardware (e.g. a CPU in a plastic blister/tray or a loose GPU) is normal on used marketplaces (OLX, Allegro Lokalnie, Vinted) and is NEVER a material problem or a reason to reject or mark unsure unless explicitly required by a watch check.',
         criteria: {
-          pass: 'The description explicitly states the item works (however briefly, in any language) and discloses no material problem; the title identifies the sought item rather than an accessory or part.',
-          reject: 'Explicit broken, defective, non-working, repair/for-parts, missing essential component, fake/replica, or another material issue — or the title shows the listing is for an accessory, part, or replacement component (fan, cooler, cooling, case, cable, adapter, battery) rather than the sought item itself, even when that accessory is functional.',
+          pass: 'The description explicitly states the item works (however briefly, in any language) and discloses no material defect or deal-breaker; the title identifies the sought item rather than an accessory or part. Missing box, retail packaging, receipt, invoice, or warranty does not block pass.',
+          reject: 'Only for genuine deal-breakers: explicit broken, damaged, defective, non-working, untested, bent pins, display artifacts, repair/for-parts, missing an essential functional component, account lock, water damage, misleading or bait pricing (e.g. price is for a different item in a bundle/list or per-piece bait), clear scam or fake/counterfeit/replica — or the listing is for an accessory, empty box, manual, sticker, part, or replacement component (fan, cooler, cooling, case, cable, adapter, battery) rather than the sought item itself, even when functional.',
           unknown: 'Description missing, ambiguous, or contradictory, or it never states whether the item works (e.g. only pickup, price, or contact details). Do not infer safety from a low price, title, or general product knowledge.',
         },
       },
