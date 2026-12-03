@@ -22,6 +22,7 @@ import {
   type Subcat,
 } from "./index";
 import { decide, JevError, readChoice, readNoul, readScoreArgmax, type Answer, type DecisionsResponse, type Question, type StatePart } from "./jev";
+import { classifyLocally, isLocalClassifierAvailable } from "./localClassifier";
 import { log } from "./log";
 import { reconcileQuantity } from "./lots";
 import { fetchPhotos, type PhotoRef } from "./photos";
@@ -686,6 +687,11 @@ function recordReuse(db: DB, listingId: number, source: ReuseSource) {
   return source;
 }
 
+/** A classification handled locally by the INT8 ONNX encoder: zero Jev cost. */
+function recordLocal(db: DB, listingId: number) {
+  db.insert(jevCalls).values({ day: marketDay(), listingId, pass: "local", ok: true, status: null, cost: 0, inputTokens: 0, error: null }).run();
+}
+
 // ---------------------------------------------------------------------------
 // Pending selection + run
 
@@ -734,6 +740,8 @@ export type ClassifyOptions = {
   dailyCapUsd?: number;
   /** Reuse the classification of an identical listing instead of calling Jev (default on). */
   reuse?: boolean;
+  /** Try the local INT8 ONNX classifier before falling back to Jev (default on when model exists). */
+  local?: boolean;
   /** Estimated cost of one listing, for the budget reservation (default: learned from calls). */
   costEstimateUsd?: number;
   /** stop early (daemon shutdown) */
@@ -748,10 +756,12 @@ export type ClassifyResult = {
   cost: number;
   /** listings classified by copying an identical listing instead of calling Jev */
   reused: number;
+  /** listings accepted locally by the INT8 ONNX model without calling Jev */
+  local?: number;
   stoppedBy?: "budget" | "signal" | "auth";
 };
 
-export type ClassifyListingResult = { cost: number; usedPhotos: boolean; needsReview: boolean; reused: boolean };
+export type ClassifyListingResult = { cost: number; usedPhotos: boolean; needsReview: boolean; reused: boolean; local?: boolean };
 
 /** Copy an identical listing's classification: no Jev call, no spend, same labels. */
 export function reuseClassification(db: DB, l: ClassifyListing, source: ReuseSource): ClassifyListingResult {
@@ -797,7 +807,7 @@ function writeClassification(db: DB, row: NewClassification): number {
 export async function classifyListing(
   db: DB,
   l: ClassifyListing,
-  opts: { photos?: boolean; index?: RepostIndex; timeoutMs?: number } = {},
+  opts: { photos?: boolean; index?: RepostIndex; timeoutMs?: number; local?: boolean } = {},
 ): Promise<ClassifyListingResult> {
   const sc = SUBCAT_BY_SLUG.get(l.subcat);
   if (!sc || sc.mode.kind === "olx") throw new Error(`subcat ${l.subcat} is not Jev-classified`);
@@ -806,6 +816,53 @@ export async function classifyListing(
   if (source) return reuseClassification(db, l, source);
 
   const version = catalogVersion();
+
+  // Try local INT8 ONNX classifier first; only low-confidence or defect-guarded rows fall back to Jev.
+  if (opts.local !== false && isLocalClassifierAvailable()) {
+    try {
+      const local = await classifyLocally(l);
+      if (local?.acceptLocally) {
+        const excluded = local.notSaleProb >= config.excludeProb || local.bundleProb >= config.excludeProb;
+        const needsReview = !excluded && local.productKey === null;
+        const quantity = reconcileQuantity({
+          jevQuantity: sc.lotPriced ? null : 1,
+          title: l.title,
+          description: l.description,
+          subcat: sc.slug,
+          lotPriced: sc.lotPriced,
+        }).quantity;
+        const row: NewClassification = {
+          listingId: l.id,
+          model: local.model,
+          catalogVersion: version,
+          contentHash: l.contentHash,
+          usedPhotos: false,
+          productKey: local.productKey,
+          productConf: local.productConf,
+          productNote: local.productKey === null ? "none" : "local_onnx",
+          condition: local.condition,
+          conditionConf: local.conditionConf,
+          notSaleProb: local.notSaleProb,
+          bundleProb: local.bundleProb,
+          quantity,
+          quantityConf: quantity !== null ? 0.9 : null,
+          warrantyProb: local.warrantyProb,
+          attrs: "{}",
+          needsReview,
+          answers: JSON.stringify({ local }),
+          cost: 0,
+          isCurrent: true,
+          createdAt: isoNow(),
+        };
+        const id = writeClassification(db, row);
+        recordLocal(db, l.id);
+        opts.index?.add(l, row, id);
+        return { cost: 0, usedPhotos: false, needsReview, reused: false, local: true };
+      }
+    } catch (e) {
+      log.warn(`local-onnx failed for ${l.id}, falling back to Jev: ${(e as Error).message}`);
+    }
+  }
   const text = buildStateText(l, sc);
   const questions: Record<string, Question> = { ...commonQuestions(sc), ...attrQuestions(sc) };
   let titleMatchId: string | null = null;
@@ -877,7 +934,7 @@ export const EPOCH_EVERY_CLASSIFICATIONS = 50;
 export async function classifyPending(db: DB, opts: ClassifyOptions = {}): Promise<ClassifyResult> {
   const cap = opts.dailyCapUsd ?? config.jevDailyCapUsd;
   const pending = pendingListings(db, opts);
-  const result: ClassifyResult = { processed: 0, failed: 0, photoPasses: 0, review: 0, cost: 0, reused: 0 };
+  const result: ClassifyResult = { processed: 0, failed: 0, photoPasses: 0, review: 0, cost: 0, reused: 0, local: 0 };
   if (!pending.length) return result;
 
   const index = opts.reuse === false ? undefined : repostIndex(db);
@@ -931,14 +988,16 @@ export async function classifyPending(db: DB, opts: ClassifyOptions = {}): Promi
         }
         let charged: number | null = null;
         try {
-          const r = await classifyListing(db, l, { photos: opts.photos ?? config.jevPhotos, index });
+          const r = await classifyListing(db, l, { photos: opts.photos ?? config.jevPhotos, index, local: opts.local });
           result.processed++;
           result.cost += r.cost;
           charged = r.cost;
           if (r.reused) result.reused++;
+          if (r.local) result.local = (result.local ?? 0) + 1;
           if (r.usedPhotos) result.photoPasses++;
           if (r.needsReview) result.review++;
-          if (result.processed % 100 === 0) log.info(`jev: ${result.processed}/${pending.length} classified (${result.reused} reused), $${result.cost.toFixed(4)}`);
+          if (result.processed % 100 === 0)
+            log.info(`jev: ${result.processed}/${pending.length} classified (${result.local ?? 0} local, ${result.reused} reused), $${result.cost.toFixed(4)}`);
         } catch (e) {
           result.failed++;
           if (e instanceof JevError && (e.status === 401 || e.status === 402 || e.status === 403 || (e.status === 0 && e.kind === "config"))) {
@@ -965,7 +1024,7 @@ export async function classifyPending(db: DB, opts: ClassifyOptions = {}): Promi
   }
 
   log.info(
-    `jev: done — ${result.processed} classified (${result.reused} reused from an identical listing, ${result.photoPasses} with photos, ${result.review} need review), ${result.failed} failed, $${result.cost.toFixed(4)}${result.stoppedBy ? `, stopped by ${result.stoppedBy}` : ""}`,
+    `jev: done — ${result.processed} classified (${result.local ?? 0} local ONNX, ${result.reused} reused from an identical listing, ${result.photoPasses} with photos, ${result.review} need review), ${result.failed} failed, $${result.cost.toFixed(4)}${result.stoppedBy ? `, stopped by ${result.stoppedBy}` : ""}`,
   );
   return result;
 }

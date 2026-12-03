@@ -1,5 +1,6 @@
 import { bumpEpoch, checkpointDb, config, describeConfig, openDb, optimizeDb, validateConfig, type DB } from "./index";
 import { classifyPending, spentToday, type ClassifyOptions, type ClassifyResult } from "./classify";
+import { isLocalClassifierAvailable } from "./localClassifier";
 import { runSweep, type SweepResult } from "./crawler";
 import { acquireWorkerLock, defaultLockPath, type WorkerLock } from "./lock";
 import { formatDuration, log } from "./log";
@@ -221,9 +222,9 @@ export function startDaemon(db: DB, opts: DaemonOptions = {}): DaemonHandle {
     let idle = 0;
     let warnedNoKey = false;
     while (!ac.signal.aborted) {
-      if (!config.openrouterKey) {
+      if (!config.openrouterKey && !isLocalClassifierAvailable()) {
         if (!warnedNoKey) {
-          log.warn("classification disabled — OPENROUTER_API_KEY is not set");
+          log.warn("classification disabled — OPENROUTER_API_KEY is not set and no local ONNX model found");
           warnedNoKey = true;
         }
         await deps.sleep(10 * 60_000, ac.signal);

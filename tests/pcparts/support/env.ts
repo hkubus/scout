@@ -13,6 +13,7 @@ for (const key of Object.keys(process.env)) {
 
 const tempAdditionsDir = mkdtempSync(join(tmpdir(), "scout-pcparts-additions-"));
 process.env.SCOUT_PCPARTS_CATALOG_ADDITIONS_DIR = tempAdditionsDir;
+process.env.SCOUT_PCPARTS_LOCAL_ENABLED = "0";
 
 process.on("exit", () => {
   try {

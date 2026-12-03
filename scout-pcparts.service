@@ -16,8 +16,11 @@ KillSignal=SIGTERM
 
 Environment=NODE_ENV=production
 Environment=TZ=Europe/Warsaw
+Environment=MALLOC_ARENA_MAX=2
 Environment=SCOUT_PCPARTS_DB_PATH=/var/lib/scout-pcparts/pcparts.sqlite
 Environment=SQLITE_TMPDIR=/var/lib/scout-pcparts/tmp
+Environment=SCOUT_PCPARTS_LOCAL_MODEL_DIR=/var/lib/scout-pcparts/model
+Environment=SCOUT_PCPARTS_LOCAL_THREADS=4
 EnvironmentFile=-/etc/scout/pcparts.env
 EnvironmentFile=-/etc/scout/pcparts-worker.env
 

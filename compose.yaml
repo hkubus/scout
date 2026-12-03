@@ -91,8 +91,11 @@ services:
     environment:
       NODE_ENV: production
       TZ: Europe/Warsaw
+      MALLOC_ARENA_MAX: "2"
       SCOUT_PCPARTS_DB_PATH: /app/pcparts-data/pcparts.sqlite
       SCOUT_PCPARTS_CATALOG_ADDITIONS_DIR: /app/pcparts-data/catalog-additions
+      SCOUT_PCPARTS_LOCAL_MODEL_DIR: ${SCOUT_PCPARTS_LOCAL_MODEL_DIR:-/app/pcparts-data/model}
+      SCOUT_PCPARTS_LOCAL_THREADS: ${SCOUT_PCPARTS_LOCAL_THREADS:-4}
       SQLITE_TMPDIR: /app/pcparts-data/tmp
       SCOUT_PCPARTS_OPENROUTER_API_KEY: ${SCOUT_PCPARTS_OPENROUTER_API_KEY:-}
       SCOUT_PCPARTS_JEV_MODEL: ${SCOUT_PCPARTS_JEV_MODEL:-typesafe/jev-1.14}

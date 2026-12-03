@@ -35,6 +35,16 @@ function envReader(env: Env, problems: ParseProblem[], baseDir: string) {
       }
       return n;
     },
+    optNum(name: string): number | null {
+      const v = env[name];
+      if (v === undefined || v === "") return null;
+      const n = Number(v);
+      if (!Number.isFinite(n)) {
+        problems.push({ key: name, value: v, want: "a number" });
+        return null;
+      }
+      return n;
+    },
     bool(name: string, fallback: boolean): boolean {
       const v = env[name];
       if (v === undefined || v === "") return fallback;
@@ -85,7 +95,7 @@ export function resolveMigrationsDir(env: Env = process.env): string {
 
 export function readPcpartsConfig(env: Env = process.env, baseDir = REPO_ROOT) {
   const problems: ParseProblem[] = [];
-  const { num, bool, path } = envReader(env, problems, baseDir);
+  const { num, optNum, bool, path } = envReader(env, problems, baseDir);
 
   const cfg = {
     /** Dedicated OpenRouter key for pcparts classification. Never falls back to Scout's key. */
@@ -96,6 +106,13 @@ export function readPcpartsConfig(env: Env = process.env, baseDir = REPO_ROOT) {
     catalogDir: path("SCOUT_PCPARTS_CATALOG_DIR", "pcparts/catalog"),
     /** Admin catalog additions (`<type>.json`), merged over catalogDir by every reader. */
     catalogAdditionsDir: catalogAdditionsDirFor(env, baseDir),
+    /** Local INT8 ONNX classifier (auto-active when model.int8.onnx exists in localModelDir). */
+    localEnabled: bool("SCOUT_PCPARTS_LOCAL_ENABLED", true),
+    localModelDir: path("SCOUT_PCPARTS_LOCAL_MODEL_DIR", "pcparts/model"),
+    localThreads: num("SCOUT_PCPARTS_LOCAL_THREADS", 4),
+    localPkThreshold: optNum("SCOUT_PCPARTS_LOCAL_PK_THRESHOLD"),
+    localCondThreshold: optNum("SCOUT_PCPARTS_LOCAL_COND_THRESHOLD"),
+    localDefectGuard: optNum("SCOUT_PCPARTS_LOCAL_DEFECT_GUARD"),
     jevModel: env.SCOUT_PCPARTS_JEV_MODEL?.trim() || "typesafe/jev-1.14",
     jevDailyCapUsd: num("SCOUT_PCPARTS_JEV_DAILY_CAP_USD", 2),
     jevConcurrency: num("SCOUT_PCPARTS_JEV_CONCURRENCY", 4),
@@ -155,6 +172,10 @@ export function validateConfig(
     if (!Number.isFinite(v) || v < min || v > max) err(key, `${v} is out of range (${min}..${max})`);
   };
 
+  int("SCOUT_PCPARTS_LOCAL_THREADS", cfg.localThreads, 1, 32);
+  if (cfg.localPkThreshold !== null) range("SCOUT_PCPARTS_LOCAL_PK_THRESHOLD", cfg.localPkThreshold, 0, 1);
+  if (cfg.localCondThreshold !== null) range("SCOUT_PCPARTS_LOCAL_COND_THRESHOLD", cfg.localCondThreshold, 0, 1);
+  if (cfg.localDefectGuard !== null) range("SCOUT_PCPARTS_LOCAL_DEFECT_GUARD", cfg.localDefectGuard, 0, 1);
   int("SCOUT_PCPARTS_JEV_CONCURRENCY", cfg.jevConcurrency, 1, 32);
   range("SCOUT_PCPARTS_JEV_DAILY_CAP_USD", cfg.jevDailyCapUsd, 0, 10_000);
   range("SCOUT_PCPARTS_JEV_TIMEOUT_MS", cfg.jevTimeoutMs, 1_000, 300_000);
@@ -204,12 +225,16 @@ export function assertConfig(opts: { needsOpenRouter?: boolean; cfg?: Config; pr
 
 /** One-line summary of the parts of the config an operator most often gets wrong. */
 export function describeConfig(cfg: Config = config): string {
+  const localReady = cfg.localEnabled && existsSync(join(cfg.localModelDir, "model.int8.onnx"));
   const bits = [
     `db ${cfg.dbPath}`,
     `sweep every ${formatHours(cfg.sweepIntervalHours)}`,
+    localReady ? `local ONNX (${cfg.localModelDir}, ${cfg.localThreads}t)` : "local ONNX off",
     `Jev ${cfg.jevModel} (cap $${cfg.jevDailyCapUsd}/day, ${cfg.jevConcurrency} concurrent${cfg.jevPhotos ? ", photos" : ", text only"})`,
   ];
-  if (!cfg.openrouterKey) bits.push("no SCOUT_PCPARTS_OPENROUTER_API_KEY (classification off)");
+  if (!cfg.openrouterKey) {
+    bits.push(localReady ? "no SCOUT_PCPARTS_OPENROUTER_API_KEY (Jev fallback off)" : "no SCOUT_PCPARTS_OPENROUTER_API_KEY (classification off)");
+  }
   return bits.join(", ");
 }
 
