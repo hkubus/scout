@@ -44,7 +44,7 @@ test('exposes the documented Scout tool surface', async () => {
     try {
       const listed = await client.listTools();
       assert.deepEqual(listed.tools.map((tool) => tool.name).sort(), [...SCOUT_MCP_TOOL_NAMES].sort());
-      // Hatbot's contract: every read tool says so; only these write.
+      // MCP agent contract: every read tool says so; only these write.
       const writers = new Set(['scout_queue_scan', 'scout_watch_create', 'scout_watch_update', 'scout_market_watch_create', 'scout_market_watch_update', 'scout_market_scan', 'scout_listing_action', 'scout_record_outcome', 'scout_verify_listing']);
       for (const tool of listed.tools) assert.equal(tool.annotations?.readOnlyHint, !writers.has(tool.name), tool.name);
       for (const tool of listed.tools) if (!writers.has(tool.name)) assert.equal(tool.annotations?.destructiveHint, undefined, tool.name);
@@ -299,7 +299,7 @@ test('scout_price_reference prices a matched watch and returns a null best when 
     try {
       const tool = (await client.listTools()).tools.find((entry) => entry.name === 'scout_price_reference')!;
       assert.deepEqual(tool.annotations, { readOnlyHint: true, idempotentHint: true });
-      // Changing this hash makes the owner re-approve scout_price_reference in Hatbot.
+      // Changing this hash makes MCP clients re-approve scout_price_reference.
       const definitionHash = createHash('sha256').update(JSON.stringify([tool.name, tool.description ?? '', tool.inputSchema])).digest('hex');
       assert.equal(definitionHash, 'b5c8db2577fff164751fb1a8472d9f436b0921bfcffb64466b0d9bdc66ca40ec');
 
@@ -384,7 +384,7 @@ test('scout_listing_detail adds the negotiation block and a compact format', asy
   } finally { context.close(); }
 });
 
-test('scout_record_outcome takes Hatbot\'s call, is idempotent per negotiation, and errors in the tool shape', async () => {
+test('scout_record_outcome takes an agent\'s call, is idempotent per negotiation, and errors in the tool shape', async () => {
   const context = fixture();
   try {
     const { server, client } = await connectedClient(context.service);
@@ -392,7 +392,7 @@ test('scout_record_outcome takes Hatbot\'s call, is idempotent per negotiation, 
       const tool = (await client.listTools()).tools.find((entry) => entry.name === 'scout_record_outcome')!;
       assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true });
 
-      // What Hatbot's negotiate_close sends, plus its negotiation id.
+      // Typical payload sent by an MCP negotiation agent when closing a negotiation.
       const call = { negotiationId: 'neg-1', listingKey: 'OLX:11', outcome: 'agreed', price: 1700, asking: 2000, currency: 'PLN' };
       const text = toolText(await client.callTool({ name: 'scout_record_outcome', arguments: call }) as never);
       const recorded = JSON.parse(text);
@@ -698,9 +698,9 @@ test('scout_verify_listing reports refusals as tool errors', async () => {
   }
 });
 
-// Hatbot's MCP plugin (apps/brain/src/plugins/mcp/index.ts, moneyKind) makes
-// a tool whose name or description reads as a payment or a purchase always
-// ask the owner. A copy of its patterns, so the listing tools never trip them.
+// Strict MCP client safety filters make a tool whose name or description reads
+// as a payment or a purchase always ask the owner. A copy of those patterns,
+// so the listing tools never trip them.
 const PAYS = /\b(pay|pays|paid|paying|payments?|payouts?|checkout|check out|transfers?|transferring|refunds?|withdraw|withdrawals?|money|funds|charges?|spend|spends|spending|donate|donates|donating|donations?|tip|invoices?|wire|deposits?|swap|swaps|swapping|trade|trades|trading|(credit|debit|saved|gift|payment) cards?)\b/i;
 const BUYS = /\b(buy|buys|buying|purchase|purchases|purchasing|orders?|ordering|bid|bids|bidding|subscribe|subscriptions?|book|books|booking|reserve|reserves|reserving|reservations?|sell|sells|selling|(make|makes|send|submit|accept)s? offers?)\b/i;
 // Stricter than the plugin, which would let some of these through: the handoff keeps them out entirely.
@@ -731,7 +731,7 @@ test('the listing tools use no money or selling words in their names and descrip
   } finally { context.close(); }
 });
 
-test('Hatbot reads a ready flip, its draft and photos, and records each channel', async () => {
+test('an MCP agent reads a ready flip, its draft and photos, and records each channel', async () => {
   const context = fixture();
   try {
     const flip = context.flips.create({ title: 'RTX 3070', buyChannel: 'OLX', boughtOn: '2026-10-01', buyPrice: 900 });
@@ -805,7 +805,7 @@ const olxState = (value: string) => ({ cookies: [{ name: 'access_token', value, 
 test('connected apps get only the marketplace sessions the owner shared', async () => {
   const context = fixture(true);
   try {
-    context.service.saveMarketplaceSession('OLX', 'Haggler', olxState('first'));
+    context.service.saveMarketplaceSession('OLX', 'Main account', olxState('first'));
     context.service.saveMarketplaceSession('Vinted', '', { cookies: [{ name: 'v', value: 'x', domain: 'www.vinted.pl', path: '/' }], origins: [] });
     const { server, client } = await connectedClient(context.service, null, true);
     try {
@@ -826,7 +826,7 @@ test('connected apps get only the marketplace sessions the owner shared', async 
       context.service.shareMarketplaceSession('OLX', false);
       context.service.shareMarketplaceSession('OLX', true);
       assert.equal((await list())[0].revision, shared.revision, 'the revision holds until the session is imported again');
-      context.service.saveMarketplaceSession('OLX', 'Haggler', olxState('second'));
+      context.service.saveMarketplaceSession('OLX', 'Main account', olxState('second'));
       assert.notEqual((await list())[0].revision, shared.revision);
       assert.equal(context.service.marketplaceSessions().find((item) => item.marketplace === 'OLX')?.sharedWithApps, true, 're-importing keeps the choice');
     } finally {

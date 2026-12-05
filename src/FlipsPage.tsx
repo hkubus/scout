@@ -486,7 +486,7 @@ function SellDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; feePre
   );
 }
 
-/** The marketplaces the browser extension fills and Hatbot posts on. */
+/** The marketplaces the browser extension fills and connected agents post on. */
 const LISTING_PLATFORMS = LISTING_CHANNELS;
 const MAX_PHOTO_EDGE = 2000;
 
@@ -729,15 +729,15 @@ function ListingDialog({ flip, feePresets, onClose, onSaved }: { flip: Flip; fee
 const PARCEL_SIZE_LABELS: Record<ParcelSize, string> = { small: "Small (fits a shoebox)", medium: "Medium (a larger box)", large: "Large (a moving box)" };
 
 export const LISTING_STATUS_LABELS: Record<ListingChannelStatus, string> = {
-  ready: "Waiting for Hatbot",
+  ready: "Waiting for agent",
   listed: "Listed",
   failed: "Failed",
-  declined: "Declined in Hatbot",
+  declined: "Declined",
 };
 
 /**
- * "Ready to list": Hatbot asks you once in its chat, then posts the flip's
- * listing draft on the picked marketplaces and sends each link back.
+ * "Ready to list": an MCP agent posts the flip's listing draft on the picked
+ * marketplaces and sends each link back.
  */
 function ReadyDialog({ flip, onClose, onSaved, onEditListing }: { flip: Flip; onClose: () => void; onSaved: (flip: Flip, message: string) => void; onEditListing: () => void }) {
   const listed = flip.listingChannels.filter((item) => item.status === "listed").map((item) => item.channel);
@@ -768,12 +768,12 @@ function ReadyDialog({ flip, onClose, onSaved, onEditListing }: { flip: Flip; on
       footer={<>
         {flip.readyToList ? <button className="outline-button danger-outline ready-cancel" disabled={busy} onClick={() => void run(() => api.cancelReadyToList(flip.id), `${flip.title} is no longer ready to list.`)}>Cancel listing</button> : null}
         <button className="outline-button" disabled={busy} onClick={onClose}>Close</button>
-        <button className="primary-button" disabled={busy || !channels.length || gaps.length > 0} onClick={() => void run(() => api.markReadyToList(flip.id, channels), `${flip.title} is ready to list. Hatbot will ask you before posting it.`)}>
+        <button className="primary-button" disabled={busy || !channels.length || gaps.length > 0} onClick={() => void run(() => api.markReadyToList(flip.id, channels), `${flip.title} is ready to list. A connected agent will pick it up over MCP.`)}>
           {busy ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}{flip.readyToList ? (retrying ? "Retry" : "Update") : "Ready to list"}
         </button>
       </>}
     >
-      <p className="field-hint">Hatbot asks you once in its chat, then Haggler posts the listing on each marketplace from its browser and sends the link back here. Editing the listing afterwards makes Hatbot ask again.</p>
+      <p className="field-hint">A connected MCP agent reads this draft, posts the listing on each picked marketplace, and reports each link back here. Editing the listing afterwards creates a new revision so the agent checks in again.</p>
       <div className="field-label">
         <span>List on</span>
         <div className="source-options">
@@ -811,7 +811,7 @@ function ReadyDialog({ flip, onClose, onSaved, onEditListing }: { flip: Flip; on
           ))}
         </ul>
       ) : null}
-      {flip.listingChannels.some((item) => item.status === "failed" || item.status === "declined") ? <small className="field-hint">Retry sends failed and declined marketplaces to Hatbot again.</small> : null}
+      {flip.listingChannels.some((item) => item.status === "failed" || item.status === "declined") ? <small className="field-hint">Retry queues failed and declined marketplaces for your agent again.</small> : null}
       {error ? <div className="form-error" role="alert"><AlertTriangle size={15} />{error}</div> : null}
     </Modal>
   );

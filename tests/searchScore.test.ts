@@ -243,9 +243,9 @@ test('an unknown or archived watch fails before any marketplace fetch', async ()
   } finally { context.close(); }
 });
 
-// Hatbot's MCP plugin makes a tool whose name or description reads as a
-// payment or a purchase ask the owner every time (see tests/mcp.test.ts), and
-// hat's deal hunts run scout_search unattended.
+// Strict MCP client safety filters make a tool whose name or description reads
+// as a payment or a purchase ask the owner every time (see tests/mcp.test.ts),
+// and automated deal hunts run scout_search unattended.
 const PAYS = /\b(pay|pays|paid|paying|payments?|payouts?|checkout|check out|transfers?|transferring|refunds?|withdraw|withdrawals?|money|funds|charges?|spend|spends|spending|donate|donates|donating|donations?|tip|invoices?|wire|deposits?|swap|swaps|swapping|trade|trades|trading|(credit|debit|saved|gift|payment) cards?)\b/i;
 const BUYS = /\b(buy|buys|buying|purchase|purchases|purchasing|orders?|ordering|bid|bids|bidding|subscribe|subscriptions?|book|books|booking|reserve|reserves|reserving|reservations?|sell|sells|selling|(make|makes|send|submit|accept)s? offers?)\b/i;
 

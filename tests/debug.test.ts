@@ -176,8 +176,8 @@ test('the private flip ledger and negotiation outcomes are hidden from tables, r
 test('connected apps are hidden like the flip ledger', async () => {
   const context = fixture();
   try {
-    context.db.prepare("INSERT INTO oauth_clients (id, name, redirect_uris_json, created_at) VALUES ('c1', 'Hatbot', '[]', 'now')").run();
-    context.db.prepare("INSERT INTO connected_app_tokens (token_hash, client_id, client_name, created_at) VALUES ('digest', 'c1', 'Hatbot', 'now')").run();
+    context.db.prepare("INSERT INTO oauth_clients (id, name, redirect_uris_json, created_at) VALUES ('c1', 'MCP Agent', '[]', 'now')").run();
+    context.db.prepare("INSERT INTO connected_app_tokens (token_hash, client_id, client_name, created_at) VALUES ('digest', 'c1', 'MCP Agent', 'now')").run();
     const names = context.debug.schema().tables.map((table: { name: string }) => table.name);
     for (const table of ['oauth_clients', 'oauth_codes', 'connected_app_tokens']) {
       assert.equal(names.includes(table), false, table);

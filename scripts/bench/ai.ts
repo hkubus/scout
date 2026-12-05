@@ -176,7 +176,7 @@ bench.metric('ai.relevance.unsure_rate', 'Relevance calls in the unsure band (0.
 bench.metric('ai.relevance.lowconf_relevant_rate', 'Relevance calls with 0.6 ≤ p < 0.7 (relevant, weakly)', pct(ratio(relP.filter((p) => p >= 0.6 && p < 0.7).length, relP.length)), '%', 'lower');
 
 // Who asks: a hash in manual_relevance_cache came from a manual search (MCP /
-// Hatbot / UI search); a hash in listing_relevance from a watch scan.
+// agent / UI search); a hash in listing_relevance from a watch scan.
 const manualHashes = new Set(all<{ input_hash: string }>(db, 'SELECT input_hash FROM manual_relevance_cache').map((row) => row.input_hash));
 const watchHashes = new Set(all<{ input_hash: string }>(db, 'SELECT input_hash FROM listing_relevance').map((row) => row.input_hash));
 const origin = { watch: 0, manual: 0, both: 0, unknown: 0 };

@@ -1,5 +1,5 @@
 // Connected apps: OAuth 2.1 with PKCE for public clients, as in MCP's
-// authorization spec, so an app such as Hatbot connects with one button
+// authorization spec, so an MCP client or agent connects with one button
 // instead of the operator editing SCOUT_API_TOKENS. The app registers itself,
 // the operator presses Allow on Scout's "Let … in?" page, and the app trades
 // the one-time code for a token that works on /mcp only. Codes and tokens are

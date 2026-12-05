@@ -273,7 +273,7 @@ const RESEARCH_READY_SAMPLES = 10;
 const COMPARABLES_LIMIT = 10;
 /** Its median needs this many comparables. */
 const COMPARABLES_MEDIAN_MIN = 3;
-/** Comparable titles are cut to this length; Hatbot pays per token. */
+/** Comparable titles are cut to this length to save MCP agent context tokens. */
 const COMPARABLE_TITLE_CHARS = 100;
 const INBOX_READ_GUARD_KEY = 'inbox_read_guard';
 /** scout_listing_detail lists at most this many of a seller's other listings. */
@@ -4224,7 +4224,7 @@ export class ScoutService {
 
   /**
    * scout_record_outcome: how one of the operator's negotiations ended.
-   * Hatbot's negotiation id is the key, so recording it again updates that
+   * The caller's negotiation id is the key, so recording it again updates that
    * row, and optional fields left out keep their stored values. The listing
    * need not be in Scout's database; when it is, the outcome is filed under
    * the watch it was placed in at the first recording.

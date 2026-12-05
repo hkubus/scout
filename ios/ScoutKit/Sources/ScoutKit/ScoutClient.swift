@@ -254,7 +254,7 @@ public struct ScoutClient: Sendable {
         return response.flip
     }
 
-    /// Takes a flip out of Hatbot's list; listed channels keep their link.
+    /// Takes a flip out of the ready-to-list queue for agents; listed channels keep their link.
     public func cancelReadyToList(flipId: Int) async throws -> Flip {
         let response: FlipResponse = try await send("DELETE", "/api/flips/\(flipId)/ready", body: EmptyBody())
         return response.flip

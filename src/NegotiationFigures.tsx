@@ -87,7 +87,7 @@ function RoleTable({ outcomes, minAgreed, showAllRow }: { outcomes: RoleOutcomes
 }
 
 const footnote = (minAgreed: number) =>
-  `All time. Final prices from negotiations Hatbot recorded, as a share of the asking price; a share shows once a group has ${minAgreed} agreed. They never feed Scout's typical prices.`;
+  `All time. Final prices from negotiations recorded over MCP, as a share of the asking price; a share shows once a group has ${minAgreed} agreed. They never feed Scout's typical prices.`;
 
 /** The Analytics page's "Your negotiations" card: every role, watch × marketplace, all time. */
 export function NegotiationOutcomesSection({ figures, showAllRow }: { figures: NegotiationFigures; showAllRow: boolean }) {

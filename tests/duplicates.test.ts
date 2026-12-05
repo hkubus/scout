@@ -377,7 +377,7 @@ test('compact agent detail lists copies only when there are some', async () => {
 });
 
 // Follow-ups to #47: hidden copies, stale copies, asking-price wording,
-// Hatbot's compact rows and the chip order.
+// MCP compact rows and the chip order.
 
 async function callTool(service: ScoutService, name: string, args: Record<string, unknown>) {
   const server = createScoutMcpServer(service, null);
@@ -474,7 +474,7 @@ test('the feed chip uses only copies seen in the last 3 days; the detail still l
   } finally { context.close(); }
 });
 
-test('compact rows Hatbot reads (scout_deals, compact scout_listings) gain the cheapest recent copy as optional keys', async () => {
+test('compact rows MCP agents read (scout_deals, compact scout_listings) gain the cheapest recent copy as optional keys', async () => {
   const context = fixture();
   try {
     seedThreeCopies(context.db);

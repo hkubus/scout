@@ -142,7 +142,7 @@ struct SettingsView: View {
         }
     }
 
-    /// Apps let in over OAuth from their own settings, such as Hatbot.
+    /// MCP clients and agents let in over OAuth from their own settings.
     @ViewBuilder
     private var connectedAppsSection: some View {
         if let connectedApps {
@@ -170,7 +170,7 @@ struct SettingsView: View {
                 if let disconnectError {
                     Text(disconnectError).foregroundStyle(.red)
                 } else {
-                    Text("Apps such as Hatbot connect from their own settings. They can see your watches, listings and flips, and record where flips went up.")
+                    Text("MCP clients and agents connect from their own settings. They can see your watches, listings and flips, and record where flips went up.")
                 }
             }
             .confirmationDialog(

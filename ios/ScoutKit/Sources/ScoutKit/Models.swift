@@ -360,7 +360,7 @@ public struct WatchAnalytics: Codable, Hashable, Sendable {
     public var negotiations: NegotiationFigures?
 }
 
-/// An app let in over OAuth from its own settings (e.g. Hatbot). Its token
+/// An MCP client or agent let in over OAuth from its own settings. Its token
 /// works on Scout's MCP server only; disconnecting revokes it at once.
 public struct ConnectedApp: Codable, Hashable, Sendable, Identifiable {
     public var id: Int

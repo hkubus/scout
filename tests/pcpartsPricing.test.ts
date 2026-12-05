@@ -379,7 +379,7 @@ test('flips enrichment, agent flips, flip opportunities, and scout_price_referen
     assert.ok(opps[0].estimatedNet > 200);
     assert.equal(opps[0].marketReference?.productKey, 'gpu:rtx-3070');
 
-    // Hatbot's scout_price_reference `best` contract remains untouched (still null because Scout watch has <4 samples).
+    // The MCP scout_price_reference `best` contract remains untouched (still null because Scout watch has <4 samples).
     const ref = await serviceOn.priceReferenceWithExternal({ query: 'RTX 3070' });
     assert.equal(ref.best, null);
     assert.equal(ref.external?.typicalPrice, 1280);

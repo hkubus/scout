@@ -32,9 +32,9 @@ function seed(db: any) {
   run("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('discord_webhook', ?, ?), ('openrouter_api_key', ?, ?), ('legacy_api_key', 'sk-or-v1-plain-legacy', ?), ('deepseek_model', 'deepseek/deepseek-v4-flash', ?)", WEBHOOK, now, API_KEY, now, now, now);
   run("INSERT INTO marketplace_sessions (marketplace, label, storage_state_encrypted, created_at, updated_at, signed_in, check_detail) VALUES ('OLX', 'Konto kubus@example.com', ?, ?, ?, 1, 'Signed in')", SESSION, now, now);
   run("INSERT INTO auth_sessions (token_hash, credential_id, created_at, last_seen_at, expires_at, ip, user_agent) VALUES ('auth-token-hash', 'password', ?, ?, ?, '203.0.113.9', 'Firefox')", now, now, now);
-  run("INSERT INTO oauth_clients (id, name, redirect_uris_json, created_at) VALUES ('client-1', 'Hatbot', '[]', ?)", now);
+  run("INSERT INTO oauth_clients (id, name, redirect_uris_json, created_at) VALUES ('client-1', 'MCP Agent', '[]', ?)", now);
   run("INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, expires_at) VALUES ('oauth-code-hash', 'client-1', 'https://example.com/cb', 'challenge', ?)", now);
-  run("INSERT INTO connected_app_tokens (token_hash, client_id, client_name, created_at) VALUES ('app-token-hash', 'client-1', 'Hatbot', ?)", now);
+  run("INSERT INTO connected_app_tokens (token_hash, client_id, client_name, created_at) VALUES ('app-token-hash', 'client-1', 'MCP Agent', ?)", now);
 
   run("INSERT INTO watches (id, name, query, sources_json, enabled, next_scan_at, created_at, updated_at) VALUES ('watch-1', 'RTX 3070', 'rtx 3070', '[\"OLX\"]', 1, ?, ?, ?)", now, now, now);
   const listing = run("INSERT INTO listings (marketplace, listing_id, title, price_pln, typical_pln, url, first_seen_at, last_seen_at) VALUES ('OLX', 'olx-1', 'RTX 3070 Gaming', 1100, 1400, 'https://www.olx.pl/d/oferta/olx-1', ?, ?)", now, now).lastInsertRowid;

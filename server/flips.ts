@@ -14,7 +14,7 @@ export const MAX_FLIP_PHOTOS = 20;
 export const MAX_FLIP_PHOTO_BYTES = 10 * 1024 * 1024;
 /** Long edge of a stored photo; the marketplaces show no more than this. */
 export const MAX_FLIP_PHOTO_EDGE = 2000;
-/** A photo sent to Hatbot stays under about 2 MB once base64-encoded. */
+/** A photo sent over MCP stays under about 2 MB once base64-encoded. */
 export const MAX_POSTING_PHOTO_BYTES = 1_500_000;
 /** Where each marketplace's own listings live. */
 export const LISTING_HOSTS: Record<ListingChannel, string> = { OLX: 'olx.pl', 'Allegro Lokalnie': 'allegrolokalnie.pl', Vinted: 'vinted.pl' };
@@ -136,7 +136,7 @@ function listingChannelsFromJson(value: unknown): FlipListingChannel[] {
   return LISTING_CHANNELS.flatMap((channel) => byChannel.get(channel) ?? []);
 }
 
-/** What `scout_flip` hands Hatbot to post. */
+/** What `scout_flip` hands an MCP agent to post. */
 export interface FlipToPost {
   id: number;
   updatedAt: string;
@@ -268,7 +268,7 @@ export class FlipStore {
   }
 
   /**
-   * A flip marked ready keeps a complete draft, so Hatbot never sees one
+   * A flip marked ready keeps a complete draft, so an MCP agent never sees one
    * with a gap: an edit that would leave one is refused.
    */
   private assertStillComplete(flip: Flip, listing: FlipListing | null, photoCount: number) {
@@ -296,7 +296,7 @@ export class FlipStore {
 
   /**
    * Move the draft's revision when what gets posted changed (or `force`).
-   * Hatbot asks the owner again on every new revision, so recording a
+   * An MCP agent checks in again on every new revision, so recording a
    * channel's status never calls this. Each revision is later than the last.
    */
   private revise(id: number, force = false) {
@@ -353,7 +353,7 @@ export class FlipStore {
   }
 
   /**
-   * Hatbot's report for one channel. `listed` is always kept, even after a
+   * An MCP agent's report for one channel. `listed` is always kept, even after a
    * cancel, because the listing is live; `failed` and `declined` only change
    * a picked channel that isn't listed. Repeating a report changes nothing,
    * and the draft's revision never moves.
@@ -391,7 +391,7 @@ export class FlipStore {
   }
 
   /**
-   * Sold flips still up on a channel Hatbot posted to: listed with a URL, not
+   * Sold flips still up on a channel an agent posted to: listed with a URL, not
    * where it sold, and not ticked off in the delist checklist yet.
    */
   toTakeDown() {
@@ -405,7 +405,7 @@ export class FlipStore {
     });
   }
 
-  /** Hatbot took a sold flip's listing down on `channel`: ticked in the delist checklist. */
+  /** An MCP agent took a sold flip's listing down on `channel`: ticked in the delist checklist. */
   recordTakenDown(flipId: number, channel: string) {
     if (!isListingChannel(channel)) throw new ServiceError(`Unknown channel "${channel}": use OLX, Allegro Lokalnie or Vinted`, 400);
     const flip = this.get(flipId);
@@ -415,7 +415,7 @@ export class FlipStore {
     this.onChange({ id: flipId });
   }
 
-  /** The draft of a flip marked ready, as Hatbot posts it. */
+  /** The draft of a flip marked ready, as an MCP agent posts it. */
   toPost(id: number): FlipToPost {
     const flip = this.get(id);
     if (!flip.readyToList || !flip.listing?.condition) throw new ServiceError(`Flip ${id} is not marked ready to list`, 404);

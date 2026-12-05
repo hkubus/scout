@@ -127,7 +127,7 @@ app.addHook('onRequest', async (request, reply) => {
   const route = request.routeOptions.url;
   if (!isProtectedRoute(route) && !isOAuthRoute(route)) return;
 
-  // A connected app (Hatbot) gets its own bucket, so it neither eats nor runs out of the dashboard's.
+  // A connected MCP app gets its own bucket, so it neither eats nor runs out of the dashboard's.
   // Other /mcp POSTs count like any API call; the handler charges live tool
   // calls to the expensive bucket once the body is parsed and auth passed.
   const connectedApp = route === '/mcp' && isConnectedAppToken(bearerToken(request.headers.authorization) ?? '');
@@ -729,7 +729,7 @@ app.put('/api/flips/:id/listing', async (request, reply) => {
   if (!listing.success) return reply.code(400).send({ error: 'Invalid listing draft', details: listing.error.flatten() });
   return { flip: flips.setListing(params.data.id, listing.data) };
 });
-// "Ready to list": Hatbot posts the draft on these channels (see docs/hatbot-listing-plan.md).
+// "Ready to list": a connected MCP agent posts the draft on these channels (see docs/mcp-listing-plan.md).
 app.put('/api/flips/:id/ready', async (request, reply) => {
   const params = flipIdParams.safeParse(request.params);
   if (!params.success) return reply.code(400).send({ error: 'A valid flip id is required' });
@@ -1190,7 +1190,7 @@ if (existsSync(distPath)) {
   });
 }
 
-// Connected apps (OAuth for MCP clients such as Hatbot). The "Let … in?" page
+// Connected apps (OAuth for MCP clients and agents). The "Let … in?" page
 // is the dashboard shell, which signs the operator in first when needed.
 await registerOAuthRoutes(app, {
   store: connectedApps,

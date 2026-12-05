@@ -21,8 +21,8 @@ const verificationChecks = z.array(z.object({ text: z.string().trim().min(1).max
 const watchId = z.string().trim().min(1).max(160);
 const variantKey = z.string().trim().min(1).max(64).describe('A model variant id of the watch (scout_watches); __other__ is its unmatched bucket.');
 const dealTier = z.enum(DEAL_TIERS);
-// Descriptions say "exchange offer" for the swap flag: Hatbot's moneyKind
-// treats swap as a payment word, and the tests hold every description to it.
+// Descriptions say "exchange offer" for the swap flag: strict MCP client
+// money-word filters treat swap as a payment word, and the tests enforce this.
 const feedExcludeFlags = z.array(z.enum(STORED_LISTING_FLAGS)).max(STORED_LISTING_FLAGS.length)
   .describe('Leave out listings with any of these quick flags: for_parts (broken, for parts or repair), wanted_ad (a wanted ad), the exchange-offer flag (zamiana), replica (fake or copy), damaged (condition label says damaged), locked (iCloud, FRP/Google account or MDM lock). Flagged rows carry flags either way.');
 const flipChannel = z.enum(FLIP_CHANNELS);
@@ -73,10 +73,9 @@ export const SCOUT_MCP_TOOL_NAMES = [
 ] as const;
 
 /**
- * Hatbot's listing tools (docs/hatbot-listing-plan.md). Hatbot's MCP plugin
- * reads tool names and descriptions for money words and would make any tool
- * it suspects ask the owner every time, so these never use them; the test
- * runs the plugin's patterns over them.
+ * Listing tools for MCP agents (docs/mcp-listing-plan.md). Some MCP clients
+ * scan tool names and descriptions for money words and require manual approval
+ * on every call if matched, so these avoid them; tests verify the patterns.
  */
 export const SCOUT_MCP_LISTING_TOOL_NAMES = [
   'scout_flips_to_list',
@@ -88,8 +87,8 @@ export const SCOUT_MCP_LISTING_TOOL_NAMES = [
 ] as const;
 
 /**
- * The marketplace sessions the operator shared with connected apps, so
- * Hatbot's own browser can use those logins. Only connected apps get them,
+ * The marketplace sessions the operator shared with connected apps, so an
+ * MCP client's own browser can use those logins. Only connected apps get them,
  * never SCOUT_API_TOKENS clients.
  */
 export const SCOUT_MCP_SESSION_TOOL_NAMES = [
@@ -562,7 +561,7 @@ export function registerScoutMcpTools(server: McpServer, service: ScoutService) 
   });
 }
 
-/** The flips the owner marked "Ready to list", for Hatbot to post, and to take down once one has a sale. */
+/** The flips the owner marked "Ready to list", for an MCP agent to post, and to take down once one has a sale. */
 export function registerScoutListingMcpTools(server: McpServer, flips: FlipStore) {
   server.registerTool('scout_flips_to_list', {
     description: 'Flips the owner marked "Ready to list" in Scout, each with its draft revision (updatedAt) and every picked marketplace with its status: ready (to be posted), listed (with url), failed (with error) or declined. updatedAt moves only when what gets posted changes, never when a status is recorded. Database only.',
@@ -584,7 +583,7 @@ export function registerScoutListingMcpTools(server: McpServer, flips: FlipStore
     inputSchema: { id: z.number().int().positive().describe('Photo id from scout_flip.') },
     annotations: { readOnlyHint: true },
   }, async ({ id }) => {
-    // Text, not image content: Hatbot's MCP client drops image content.
+    // Text, not image content: some MCP clients drop image content.
     try { return text(await flips.photoToPost(id)); } catch (error) { return toolError(error); }
   });
 

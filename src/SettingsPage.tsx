@@ -27,7 +27,7 @@ const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";
 
 /** A settings card: a one-line title, an optional status, and its fields. */
-/** Apps let in over OAuth from their own settings (e.g. Hatbot); Disconnect revokes the token at once. */
+/** MCP clients and agents let in over OAuth from their own settings; Disconnect revokes the token at once. */
 function ConnectedAppsSection({ onToast }: { onToast: (message: string, type?: "success" | "error" | "info") => void }) {
   const [apps, setApps] = useState<ConnectedApp[] | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
@@ -59,7 +59,7 @@ function ConnectedAppsSection({ onToast }: { onToast: (message: string, type?: "
       {apps === null ? (
         <p className="settings-inline-note">Loading…</p>
       ) : apps.length === 0 ? (
-        <p className="settings-inline-note">No apps are connected. An app such as Hatbot connects from its own settings: you type Scout's address there and press Allow here.</p>
+        <p className="settings-inline-note">No apps are connected. An MCP client or agent connects from its own settings: enter Scout's address there and press Allow here.</p>
       ) : (
         <div className="session-status-list">
           {apps.map((app) => (
@@ -687,7 +687,7 @@ export default function SettingsPage({
                         <input type="checkbox" role="switch" checked={session.useForChecks} disabled={savingSession} onChange={(event) => void setMarketplaceSessionUse(session.marketplace, event.target.checked)} />
                         Use for scans
                       </label>
-                      <label className="session-share" title={settings?.authEnabled ? "Connected apps such as Hatbot can sign their own browser in with this session" : "Needs Scout's sign-in: without it anyone on your network could connect an app"}>
+                      <label className="session-share" title={settings?.authEnabled ? "Connected MCP clients and agents can sign their own browser in with this session" : "Needs Scout's sign-in: without it anyone on your network could connect an app"}>
                         <input type="checkbox" checked={session.sharedWithApps} disabled={savingSession || (!settings?.authEnabled && !session.sharedWithApps)} onChange={(event) => void shareMarketplaceSession(session.marketplace, event.target.checked)} />
                         Share with connected apps
                       </label>

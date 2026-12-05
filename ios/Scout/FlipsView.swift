@@ -574,12 +574,12 @@ struct FlipEditorView: View {
         } header: {
             Text(verbatim: "Listing photos · \(photos.count) of \(Self.maxPhotos)")
         } footer: {
-            Text("Saved to Scout right away; the browser extension and Hatbot attach them on OLX, Allegro Lokalnie and Vinted. The first one is the cover. Long-press a photo to delete it. Listing text, prices and delivery are edited on the web Flips page.")
+            Text("Saved to Scout right away; the browser extension and connected MCP agents attach them on OLX, Allegro Lokalnie and Vinted. The first one is the cover. Long-press a photo to delete it. Listing text, prices and delivery are edited on the web Flips page.")
         }
     }
 
-    /// "Ready to list": Hatbot asks once in its chat, then posts the listing
-    /// on the picked marketplaces and sends each link back.
+    /// "Ready to list": an MCP agent posts the listing on the picked
+    /// marketplaces and sends each link back.
     @ViewBuilder
     private func readySection(_ flip: Flip) -> some View {
         let records = flip.listingChannels ?? []
@@ -618,12 +618,12 @@ struct FlipEditorView: View {
                     .disabled(readying)
             }
         } header: {
-            Text(isReady ? "Ready to list" : "List with Hatbot")
+            Text(isReady ? "Ready to list" : "List with an agent")
         } footer: {
             if !readyChannels.isEmpty, !gaps.isEmpty {
                 Text(verbatim: ReadyToList.message(gaps) + " Write the listing text and prices on the web Flips page.")
             } else {
-                Text("Hatbot asks you once in its chat, then Haggler posts the listing on each marketplace and sends the link back here. Editing the listing makes it ask again; Retry sends failed and declined marketplaces again.")
+                Text("A connected MCP agent reads this draft, posts the listing on each picked marketplace, and sends the link back here. Editing the listing creates a new revision so the agent checks in again; Retry queues failed and declined marketplaces again.")
             }
         }
     }

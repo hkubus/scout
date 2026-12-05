@@ -11,7 +11,7 @@ import type { PriceReference } from '../src/types';
 if (process.env.SCOUT_JEV_MODE === undefined) process.env.SCOUT_JEV_MODE = 'legacy';
 
 /**
- * The rules Hatbot reads `best` by: null, or a named candidate with a positive
+ * The rules MCP clients read `best` by: null, or a named candidate with a positive
  * price, whole sample count and quartiles that bracket the typical price.
  */
 function assertBestContract(best: PriceReference['best']) {

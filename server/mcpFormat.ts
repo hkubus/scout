@@ -3,9 +3,9 @@ import { SearchConfigError, type Marketplace } from './marketplaces';
 import { vintedFeesNote } from '../src/listingSignals';
 
 /**
- * Compact `scout_search` output for agents (`format: "compact"`). Hatbot and
- * other MCP clients read these keys, so none may be removed or retyped; add
- * keys instead, and bump `schemaVersion` only for a breaking change.
+ * Compact `scout_search` output for agents (`format: "compact"`). MCP clients
+ * and agents rely on these keys, so none may be removed or retyped; add keys
+ * instead, and bump `schemaVersion` only for a breaking change.
  */
 export const COMPACT_SEARCH_SCHEMA_VERSION = 1;
 

@@ -28,7 +28,7 @@ public actor DemoTransport: HTTPTransport {
         marketListings = DemoMarket.listings(dashboard: dashboard, now: now)
         flips = Self.demoFlips(now: now)
         let formatter = ISO8601DateFormatter()
-        connectedApps = [ConnectedApp(id: 1, name: "Hatbot", connectedAt: formatter.string(from: now.addingTimeInterval(-6 * 86_400)), lastUsedAt: formatter.string(from: now.addingTimeInterval(-240)))]
+        connectedApps = [ConnectedApp(id: 1, name: "MCP Agent", connectedAt: formatter.string(from: now.addingTimeInterval(-6 * 86_400)), lastUsedAt: formatter.string(from: now.addingTimeInterval(-240)))]
     }
 
     /// A few flips around today so the ledger, quarter total, and sales record have content.

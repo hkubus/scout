@@ -122,12 +122,12 @@ public struct Flip: Codable, Hashable, Sendable, Identifiable {
     public var listing: FlipListing?
     /// Listing photos in posting order. Missing on older servers.
     public var photos: [FlipPhoto]?
-    /// Marked "Ready to list": Hatbot posts it on the `ready` channels.
+    /// Marked "Ready to list": an MCP agent posts it on the `ready` channels.
     /// Missing on older servers.
     public var readyToList: Bool?
     /// Each picked marketplace and how posting went; listed ones stay after a cancel.
     public var listingChannels: [FlipListingChannel]?
-    /// The draft's revision, which Hatbot asks again on.
+    /// The draft's revision, which triggers agents to check in again on change.
     public var listingRevisedAt: String?
 
     public var isSold: Bool { soldOn != nil && salePrice != nil }
@@ -196,10 +196,10 @@ public struct ListingStatus: RawRepresentable, Codable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .ready: "Waiting for Hatbot"
+        case .ready: "Waiting for agent"
         case .listed: "Listed"
         case .failed: "Failed"
-        case .declined: "Declined in Hatbot"
+        case .declined: "Declined"
         default: rawValue.capitalized
         }
     }

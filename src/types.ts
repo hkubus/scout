@@ -1105,7 +1105,7 @@ export interface MarketplaceSession {
   updatedAt: string | null;
   lastUsedAt: string | null;
   detail: string;
-  /** Connected apps (Hatbot) may fetch this session over MCP for their own browser. */
+  /** Connected MCP clients and agents may fetch this session over MCP for their own browser. */
   sharedWithApps: boolean;
   /** Scans, detail checks and AI verification render with this session; off keeps them anonymous. */
   useForChecks: boolean;
@@ -1161,7 +1161,7 @@ export interface Flip {
   listing: import('./profit').FlipListing | null;
   /** Listing photos in posting order; bytes come from `/api/flip-photos/:id`. */
   photos: FlipPhoto[];
-  /** Marked "Ready to list": Hatbot posts it on the `ready` channels. */
+  /** Marked "Ready to list": an MCP agent posts it on the `ready` channels. */
   readyToList: boolean;
   /** Each picked marketplace and how posting went; `listed` ones stay after a cancel. */
   listingChannels: import('./profit').FlipListingChannel[];

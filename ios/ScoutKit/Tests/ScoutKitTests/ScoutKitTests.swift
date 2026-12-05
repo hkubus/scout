@@ -1091,7 +1091,7 @@ final class FlipTests: XCTestCase {
     func testConnectedAppsInDemo() async throws {
         let client = ScoutClient(baseURL: DemoTransport.baseURL, transport: DemoTransport())
         let apps = try await client.connectedApps()
-        XCTAssertEqual(apps.map(\.name), ["Hatbot"])
+        XCTAssertEqual(apps.map(\.name), ["MCP Agent"])
         XCTAssertNotNil(ScoutDate.parse(apps.first?.lastUsedAt))
         try await client.disconnectApp(id: apps[0].id)
         let after = try await client.connectedApps()
@@ -1102,7 +1102,7 @@ final class FlipTests: XCTestCase {
         } catch {
             XCTAssertEqual(error.localizedDescription, "That app is not connected")
         }
-        let decoded: ConnectedApp = try ScoutClient.decode(Data(#"{"id":7,"name":"Hatbot","connectedAt":"2026-10-25T09:00:00.000Z","lastUsedAt":null}"#.utf8))
+        let decoded: ConnectedApp = try ScoutClient.decode(Data(#"{"id":7,"name":"MCP Agent","connectedAt":"2026-10-25T09:00:00.000Z","lastUsedAt":null}"#.utf8))
         XCTAssertNil(decoded.lastUsedAt, "an app that never called Scout yet")
     }
 

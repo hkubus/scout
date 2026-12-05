@@ -1,4 +1,4 @@
-// What Hatbot (and any other MCP agent) may rely on from scout_search. The
+// What MCP agents may rely on from scout_search. The
 // compact format's keys are a contract: add keys, never remove or retype one.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -56,7 +56,7 @@ async function withClient<T>(service: ScoutService, run: (search: (args: Record<
   }
 }
 
-/** Hatbot's invariants, checked on every compact payload a test produces. */
+/** Agent-contract invariants, checked on every compact payload a test produces. */
 function assertHatContract(payload: any) {
   assert.equal(payload.error, undefined, 'no top-level error on success');
   assert.equal(payload.schemaVersion, 1);
@@ -154,7 +154,7 @@ test('scout_search without format keeps today\'s full shape', async () => {
   } finally { context.close(); }
 });
 
-test('scout_search advertises the format enum Hatbot detects', async () => {
+test('scout_search advertises the format enum MCP clients detect', async () => {
   const context = fixture();
   const server = createScoutMcpServer(context.service, null);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

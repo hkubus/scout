@@ -13,9 +13,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { openDatabase } from '../server/db';
 import { CODE_TTL_MS, CONNECTED_APP_TOKEN_PREFIX, MAX_CLIENTS, OAuthError, OAuthStore, registerOAuthRoutes } from '../server/oauth';
 
-const REDIRECT = 'https://hatbot.example/settings/plugins/scout';
+const REDIRECT = 'https://agent.example/settings/plugins/scout';
 const registration = (overrides: Record<string, unknown> = {}) => ({
-  client_name: 'Hatbot',
+  client_name: 'MCP Agent',
   redirect_uris: [REDIRECT],
   grant_types: ['authorization_code'],
   response_types: ['code'],
@@ -94,14 +94,14 @@ test('registers public clients with http(s) redirect URIs and refuses the rest',
     assert.equal(created.statusCode, 201);
     const body = created.json();
     assert.deepEqual(Object.keys(body).sort(), ['client_id', 'client_name', 'redirect_uris']);
-    assert.equal(body.client_name, 'Hatbot');
+    assert.equal(body.client_name, 'MCP Agent');
     assert.deepEqual(body.redirect_uris, [REDIRECT]);
     assert.match(body.client_id, /^[A-Za-z0-9_-]{20,}$/);
     for (const [uris, error] of [
-      [['https://hatbot.example/back#frag'], 'invalid_redirect_uri'],
+      [['https://agent.example/back#frag'], 'invalid_redirect_uri'],
       [['javascript:alert(1)'], 'invalid_redirect_uri'],
-      [['hatbot://settings'], 'invalid_redirect_uri'],
-      [['https://user:pw@hatbot.example/'], 'invalid_redirect_uri'],
+      [['agent://settings'], 'invalid_redirect_uri'],
+      [['https://user:pw@agent.example/'], 'invalid_redirect_uri'],
       [[], 'invalid_redirect_uri'],
     ] as const) {
       const refused = await app.inject({ method: 'POST', url: '/oauth/register', payload: registration({ redirect_uris: uris }) });
@@ -158,9 +158,9 @@ test('the consent page and Allow accept only a redirect_uri registered for that 
     // Allow: the page names the app and where it goes back to, and its CSP lets the form follow the 302.
     const page = await app.inject({ url: `/oauth/authorize?${good}` });
     assert.equal(page.statusCode, 200);
-    assert.match(String(page.headers['content-security-policy']), /form-action 'self' https:\/\/hatbot\.example;/);
+    assert.match(String(page.headers['content-security-policy']), /form-action 'self' https:\/\/agent\.example;/);
     const details = await app.inject({ url: `/api/oauth/authorize?${good}` });
-    assert.deepEqual(details.json(), { clientName: 'Hatbot', redirectOrigin: 'https://hatbot.example' });
+    assert.deepEqual(details.json(), { clientName: 'MCP Agent', redirectOrigin: 'https://agent.example' });
     const allowed = await app.inject({ method: 'POST', url: '/oauth/authorize', payload: `${good}&decision=allow`, headers: { 'content-type': 'application/x-www-form-urlencoded' } });
     assert.equal(allowed.statusCode, 302);
     const location = new URL(String(allowed.headers.location));
@@ -208,7 +208,7 @@ test('a code works once; replaying it revokes the token it gave', async () => {
     const token = first.json().access_token as string;
     assert.ok(token.startsWith(CONNECTED_APP_TOKEN_PREFIX));
     assert.ok(Buffer.from(token.slice(CONNECTED_APP_TOKEN_PREFIX.length), 'base64url').length >= 32);
-    assert.equal(store.verify(token)?.name, 'Hatbot');
+    assert.equal(store.verify(token)?.name, 'MCP Agent');
 
     const replay = await app.inject(tokenForm(client.client_id, code, verifier));
     assert.equal(replay.statusCode, 400);
@@ -234,7 +234,7 @@ test('the token endpoint wants the verifier that matches the challenge', async (
     }
     const otherClient = (await app.inject({ method: 'POST', url: '/oauth/register', payload: registration() })).json();
     assert.equal((await app.inject(tokenForm(otherClient.client_id, code, verifier))).json().error, 'invalid_grant', 'bound to its client');
-    assert.equal((await app.inject(tokenForm(client.client_id, code, verifier, { redirect_uri: 'https://hatbot.example/other' }))).json().error, 'invalid_grant', 'bound to its redirect_uri');
+    assert.equal((await app.inject(tokenForm(client.client_id, code, verifier, { redirect_uri: 'https://agent.example/other' }))).json().error, 'invalid_grant', 'bound to its redirect_uri');
     assert.equal((await app.inject(tokenForm(client.client_id, code, verifier, { grant_type: 'refresh_token' }))).json().error, 'unsupported_grant_type');
 
     const allowed = await app.inject(tokenForm(client.client_id, code, verifier));
@@ -259,7 +259,7 @@ test('a code lasts five minutes', () => {
     const onTime = pkce();
     const onTimeCode = store.createCode(store.authorization(authorizeParams(client.id, onTime.challenge)), t0);
     const token = exchange(onTimeCode, onTime.verifier, t0 + CODE_TTL_MS - 1_000);
-    assert.equal(store.verify(token, t0 + CODE_TTL_MS)?.name, 'Hatbot');
+    assert.equal(store.verify(token, t0 + CODE_TTL_MS)?.name, 'MCP Agent');
   } finally {
     cleanup();
   }
@@ -277,7 +277,7 @@ test('stores only digests and notes when a token was made and last used', () => 
     assert.equal(dump.includes(token), false);
     assert.equal(dump.includes(code), false);
     assert.ok(dump.includes(createHash('sha256').update(token).digest('hex')));
-    assert.deepEqual(store.list(), [{ id: 1, name: 'Hatbot', connectedAt: '2026-10-25T08:00:00.000Z', lastUsedAt: null }]);
+    assert.deepEqual(store.list(), [{ id: 1, name: 'MCP Agent', connectedAt: '2026-10-25T08:00:00.000Z', lastUsedAt: null }]);
     store.verify(token, t0 + 60_000);
     assert.equal(store.list()[0].lastUsedAt, '2026-10-25T08:01:00.000Z');
     store.verify(token, t0 + 70_000);
@@ -347,7 +347,7 @@ async function signIn(origin: string) {
   return cookie;
 }
 
-/** Hatbot's side of the flow, with the owner pressing Allow in a signed-in browser (`cookie`). */
+/** The MCP client's side of the flow, with the owner pressing Allow in a signed-in browser (`cookie`). */
 async function connect(origin: string, cookie: string | null) {
   const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json() as Record<string, string>;
   const registered = await fetch(metadata.registration_endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(registration()) });
@@ -358,10 +358,10 @@ async function connect(origin: string, cookie: string | null) {
   const browser = { ...(cookie ? { cookie } : {}), origin, 'sec-fetch-site': 'same-origin' };
   const page = await fetch(`${metadata.authorization_endpoint}?${query}`, { headers: browser });
   assert.equal(page.status, 200);
-  assert.match(page.headers.get('content-security-policy') ?? '', /form-action 'self' https:\/\/hatbot\.example;/);
+  assert.match(page.headers.get('content-security-policy') ?? '', /form-action 'self' https:\/\/agent\.example;/);
   assert.match(await page.text(), /<title>Scout<\/title>/);
   const details = await fetch(`${origin}/api/oauth/authorize?${query}`, { headers: browser });
-  assert.deepEqual(await details.json(), { clientName: 'Hatbot', redirectOrigin: 'https://hatbot.example' });
+  assert.deepEqual(await details.json(), { clientName: 'MCP Agent', redirectOrigin: 'https://agent.example' });
   const allowed = await fetch(metadata.authorization_endpoint, { method: 'POST', redirect: 'manual', headers: { ...browser, 'content-type': 'application/x-www-form-urlencoded' }, body: `${query}&decision=allow` });
   assert.equal(allowed.status, 302);
   const back = new URL(allowed.headers.get('location')!);
@@ -419,7 +419,7 @@ test('end to end: register, Allow, token, then tools/list on /mcp without the de
 
     const apps = await (await fetch(`${origin}/api/connected-apps`, { headers: { cookie } })).json() as { apps: Array<{ name: string; lastUsedAt: string | null }> };
     assert.equal(apps.apps.length, 1);
-    assert.equal(apps.apps[0].name, 'Hatbot');
+    assert.equal(apps.apps[0].name, 'MCP Agent');
     assert.ok(apps.apps[0].lastUsedAt, 'the /mcp call was noted');
   } finally {
     await scout.stop();

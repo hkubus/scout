@@ -548,7 +548,7 @@ test('a ready draft stays complete, and cancelling or a sale takes the flip out 
   } finally { context.close(); }
 });
 
-test('a sale lists the channels Hatbot posted to that are still up, until each is taken down', async () => {
+test('a sale lists the channels an agent posted to that are still up, until each is taken down', async () => {
   const context = fixture();
   try {
     const flip = context.store.create({ title: 'RTX 3070', buyChannel: 'OLX', boughtOn: '2026-10-01', buyPrice: 900, listedOn: ['Other'] });
