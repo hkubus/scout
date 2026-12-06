@@ -30,5 +30,17 @@ export default defineConfig(({ isSsrBuild }) => ({
           output: { entryFileNames: '[name].js', chunkFileNames: '[name].js' },
         },
       }
-    : { outDir: 'dist', emptyOutDir: true },
+    : {
+        outDir: 'dist',
+        emptyOutDir: true,
+        rollupOptions: {
+          output: {
+            manualChunks: (id) => {
+              if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/') || id.includes('node_modules/scheduler/')) return 'react-vendor';
+              if (id.includes('node_modules/lucide-react/')) return 'icons';
+              return undefined;
+            },
+          },
+        },
+      },
 }));

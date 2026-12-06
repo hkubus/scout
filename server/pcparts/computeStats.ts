@@ -214,7 +214,7 @@ export function computeStats(db: DB, now = new Date(), opts: StatsOptions = {}):
   //  - sold_today: the sale was recorded today.
   //  - in_window: active, or sold inside the price window. The rest (older sales, listings that
   //    left without a sale) only feeds new_n.
-  const rows = sqlite
+  const rowIter = sqlite
     .query<Row, [string, string, string, string, string, string, string, string]>(
       `SELECT subcat, status, product_key, excluded, unit_price, days_on_market, cond_group, created_jd,
               (created_jd >= julianday(?) AND created_jd < julianday(?)) AS is_new,
@@ -230,7 +230,7 @@ export function computeStats(db: DB, now = new Date(), opts: StatsOptions = {}):
             OR (l.status IN ('reposted', 'expired', 'gone') AND l.last_seen_at >= ?)
        )`,
     )
-    .all(today.from, today.to, cohortCut, today.from, today.to, window.from, soldFrom, leftFrom);
+    .iterate(today.from, today.to, cohortCut, today.from, today.to, window.from, soldFrom, leftFrom);
 
   const todayBuckets = new Map<string, Bucket>();
   const windowBuckets = new Map<string, Bucket>();
@@ -278,7 +278,7 @@ export function computeStats(db: DB, now = new Date(), opts: StatsOptions = {}):
     return s;
   };
 
-  for (const r of rows) {
+  for (const r of rowIter) {
     // new_n, today's and the healed days': every listing published that day, whatever its status now.
     const priced = !!r.product_key && !r.excluded && r.unit_price !== null && r.unit_price > 0;
     const past = newDays.length ? pastDayOf(r.created_jd) : -1;

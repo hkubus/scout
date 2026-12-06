@@ -42,6 +42,7 @@ import { compareStrongest } from '../src/listingRows';
 import type { ListingFlag, SearchDeal, SearchScoredAgainst } from '../src/types';
 import type { MatchKind } from './queryMatch';
 import { AppLog, type LogHistoryEntry } from './appLog';
+import { optimizeDatabase } from './db';
 import { SNAPSHOT_IMAGE_SHRINK_BYTES, shrinkSnapshotImage } from './snapshotImages';
 
 type Database = any;
@@ -1132,20 +1133,57 @@ export class ScoutService {
   // distinct per shape and no user text ever lands in a key — filters travel
   // through bind parameters.
   private statements = new Map<string, any>();
-  private static readonly STATEMENT_CACHE_LIMIT = 200;
+  private static readonly STATEMENT_CACHE_LIMIT = 256;
 
   private stmt(sql: string) {
     let statement = this.statements.get(sql);
-    if (!statement) {
-      if (this.statements.size >= ScoutService.STATEMENT_CACHE_LIMIT) {
-        // Evict the oldest entry so dynamically shaped pagination queries stay bounded.
-        const oldest = this.statements.keys().next().value;
-        if (oldest !== undefined) this.statements.delete(oldest);
-      }
-      statement = this.db.prepare(sql);
+    if (statement) {
+      // Promote to most-recently-used so occasional dynamic queries cannot evict hot statements.
+      this.statements.delete(sql);
       this.statements.set(sql, statement);
+      return statement;
     }
+    if (this.statements.size >= ScoutService.STATEMENT_CACHE_LIMIT) {
+      const oldest = this.statements.keys().next().value;
+      if (oldest !== undefined) this.statements.delete(oldest);
+    }
+    statement = this.db.prepare(sql);
+    this.statements.set(sql, statement);
     return statement;
+  }
+
+  // Short-TTL read cache keyed on SQLite's (total_changes, data_version) plus
+  // any external pcparts epoch. Any write on this connection increments
+  // total_changes() immediately and any commit from another connection moves
+  // data_version, so mutations and completed scans invalidate reads at once.
+  private readCache = new Map<string, { token: string; createdAt: number; expiresAt: number; value: unknown }>();
+  private static readonly READ_CACHE_LIMIT = 96;
+
+  private dbStateToken(includeExternal = false): string | null {
+    const tc = Number((this.stmt('SELECT total_changes() AS tc').get() as { tc?: number } | undefined)?.tc ?? 0);
+    const dv = Number((this.stmt('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0);
+    if (!includeExternal || !this.externalPriceSource) return `${tc}:${dv}`;
+    if (!this.externalPriceSource.cacheKey) return null;
+    return `${tc}:${dv}:${this.externalPriceSource.cacheKey()}`;
+  }
+
+  private cachedRead<T>(key: string, ttlMs: number, includeExternal: boolean, compute: () => T): T {
+    const token = this.dbStateToken(includeExternal);
+    if (token === null) return compute();
+    const now = Date.now();
+    const existing = this.readCache.get(key);
+    if (existing && existing.token === token && now >= existing.createdAt && now < existing.expiresAt) {
+      this.readCache.delete(key);
+      this.readCache.set(key, existing);
+      return existing.value as T;
+    }
+    const value = compute();
+    if (this.readCache.size >= ScoutService.READ_CACHE_LIMIT) {
+      const oldest = this.readCache.keys().next().value;
+      if (oldest !== undefined) this.readCache.delete(oldest);
+    }
+    this.readCache.set(key, { token, createdAt: now, expiresAt: now + ttlMs, value });
+    return value;
   }
 
   /** Escape `%`, `_` and `\` so user text cannot widen a LIKE pattern. */
@@ -3276,11 +3314,17 @@ export class ScoutService {
     // probe per aggregate; HAVING drops variants with no in-range observation.
     const statsRows = this.stmt(`WITH a AS MATERIALIZED (
         SELECT wl.watch_id AS watch_id, COALESCE(wl.variant_key, ?1) AS variant_key,
-          (SELECT o.observed_at FROM observations o INDEXED BY observations_watch_listing
-            WHERE o.watch_id = wl.watch_id AND o.listing_id = wl.listing_id
-              AND (w.min_price_pln IS NULL OR o.price_pln >= w.min_price_pln)
-              AND (w.max_price_pln IS NULL OR o.price_pln <= w.max_price_pln)
-            ORDER BY o.observed_at LIMIT 1) AS first_observed
+          CASE WHEN w.min_price_pln IS NULL AND w.max_price_pln IS NULL THEN
+            (SELECT o.observed_at FROM observations o INDEXED BY observations_watch_listing
+              WHERE o.watch_id = wl.watch_id AND o.listing_id = wl.listing_id
+              ORDER BY o.observed_at LIMIT 1)
+          ELSE
+            (SELECT o.observed_at FROM observations o INDEXED BY observations_watch_listing
+              WHERE o.watch_id = wl.watch_id AND o.listing_id = wl.listing_id
+                AND (w.min_price_pln IS NULL OR o.price_pln >= w.min_price_pln)
+                AND (w.max_price_pln IS NULL OR o.price_pln <= w.max_price_pln)
+              ORDER BY o.observed_at LIMIT 1)
+          END AS first_observed
         FROM watch_listings wl
         JOIN watches w ON w.id = wl.watch_id
         JOIN listings l ON l.id = wl.listing_id
@@ -3377,10 +3421,16 @@ export class ScoutService {
     const priceRows = this.stmt(`SELECT x.watch_id AS watch_id, o.price_pln AS price_pln
       FROM (
         SELECT wl.watch_id AS watch_id,
-          (SELECT o2.id FROM observations o2 INDEXED BY observations_watch_listing
-            WHERE o2.watch_id = wl.watch_id AND o2.listing_id = wl.listing_id
-              AND (w.min_price_pln IS NULL OR o2.price_pln >= w.min_price_pln) AND (w.max_price_pln IS NULL OR o2.price_pln <= w.max_price_pln)
-            ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1) AS latest_id
+          CASE WHEN w.min_price_pln IS NULL AND w.max_price_pln IS NULL THEN
+            (SELECT o2.id FROM observations o2 INDEXED BY observations_watch_listing
+              WHERE o2.watch_id = wl.watch_id AND o2.listing_id = wl.listing_id
+              ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1)
+          ELSE
+            (SELECT o2.id FROM observations o2 INDEXED BY observations_watch_listing
+              WHERE o2.watch_id = wl.watch_id AND o2.listing_id = wl.listing_id
+                AND (w.min_price_pln IS NULL OR o2.price_pln >= w.min_price_pln) AND (w.max_price_pln IS NULL OR o2.price_pln <= w.max_price_pln)
+              ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1)
+          END AS latest_id
         FROM watch_listings wl
         JOIN watches w ON w.id = wl.watch_id
         JOIN listings l ON l.id = wl.listing_id
@@ -3414,11 +3464,15 @@ export class ScoutService {
   }
 
   getWatches() {
-    return this.watches(false);
+    return this.cachedRead('watches:active:full', 10_000, false, () => this.watches(false));
   }
 
   allWatches() {
-    return this.watches(true);
+    return this.cachedRead('watches:all:full', 10_000, false, () => this.watches(true));
+  }
+
+  private cachedWatchesMeta() {
+    return this.cachedRead('watches:active:meta', 10_000, false, () => this.watches(false, undefined, false));
   }
 
   /** One watch (archived included) with the same stats as allWatches(). */
@@ -4425,53 +4479,57 @@ export class ScoutService {
    */
   flipOpportunities(limit = 12): FlipOpportunity[] {
     const capped = Math.max(1, Math.min(30, Math.floor(limit)));
-    const openKeys = new Set(
-      (this.stmt('SELECT listing_key FROM flips WHERE sold_on IS NULL AND listing_key IS NOT NULL').all() as Array<{ listing_key: string }>)
-        .map((row) => String(row.listing_key)),
-    );
-    const page = this.listingsPage({
-      visibility: 'visible',
-      aiFiltered: 'exclude',
-      excludePassed: true,
-      excludeRejected: true,
-      sort: 'deal',
-      page: 1,
-      pageSize: 120,
-    });
-    const candidates = page.listings
-      .filter((listing) => {
-        const key = listing.marketplaceListingKey ?? listing.id;
-        if (openKeys.has(key)) return false;
-        return typeof listing.estimatedNet === 'number' && listing.estimatedNet > 0 && listing.resaleBasis !== null && listing.resaleBasis !== undefined;
-      })
-      .sort((a, b) => (b.estimatedNet ?? 0) - (a.estimatedNet ?? 0) || b.dealStrength - a.dealStrength || b.observedAt.localeCompare(a.observedAt))
-      .slice(0, capped);
+    return this.cachedRead(`flipOpportunities:${capped}`, 10_000, true, () => {
+      const openKeys = new Set(
+        (this.stmt('SELECT listing_key FROM flips WHERE sold_on IS NULL AND listing_key IS NOT NULL').all() as Array<{ listing_key: string }>)
+          .map((row) => String(row.listing_key)),
+      );
+      const page = this.listingsPage({
+        visibility: 'visible',
+        aiFiltered: 'exclude',
+        excludePassed: true,
+        excludeRejected: true,
+        sort: 'deal',
+        page: 1,
+        pageSize: 120,
+        skipTotal: true,
+        skipDuplicates: true,
+      });
+      const candidates = page.listings
+        .filter((listing) => {
+          const key = listing.marketplaceListingKey ?? listing.id;
+          if (openKeys.has(key)) return false;
+          return typeof listing.estimatedNet === 'number' && listing.estimatedNet > 0 && listing.resaleBasis !== null && listing.resaleBasis !== undefined;
+        })
+        .sort((a, b) => (b.estimatedNet ?? 0) - (a.estimatedNet ?? 0) || b.dealStrength - a.dealStrength || b.observedAt.localeCompare(a.observedAt))
+        .slice(0, capped);
 
-    return candidates.map((listing): FlipOpportunity => {
-      const listingKey = listing.marketplaceListingKey ?? listing.id;
-      const basis = listing.resaleBasis!;
-      const estimatedNet = listing.estimatedNet!;
-      const marketReference = this.lookupPcpartsSync({ listingKey, title: listing.title, price: listing.price });
-      return {
-        id: listing.associationId ?? listing.id,
-        listingKey,
-        watchId: listing.watchId ?? null,
-        watch: listing.watch,
-        title: listing.title,
-        marketplace: listing.marketplace,
-        price: listing.price,
-        typical: listing.typical,
-        dealStrength: listing.dealStrength,
-        dealLabel: listing.dealLabel,
-        url: listing.url,
-        image: listing.image,
-        observed: listing.observed,
-        observedAt: listing.observedAt,
-        estimatedNet,
-        resaleBasis: basis,
-        marginPercent: basis.resalePrice > 0 ? Math.round((estimatedNet / basis.resalePrice) * 100) : null,
-        marketReference,
-      };
+      return candidates.map((listing): FlipOpportunity => {
+        const listingKey = listing.marketplaceListingKey ?? listing.id;
+        const basis = listing.resaleBasis!;
+        const estimatedNet = listing.estimatedNet!;
+        const marketReference = this.lookupPcpartsSync({ listingKey, title: listing.title, price: listing.price });
+        return {
+          id: listing.associationId ?? listing.id,
+          listingKey,
+          watchId: listing.watchId ?? null,
+          watch: listing.watch,
+          title: listing.title,
+          marketplace: listing.marketplace,
+          price: listing.price,
+          typical: listing.typical,
+          dealStrength: listing.dealStrength,
+          dealLabel: listing.dealLabel,
+          url: listing.url,
+          image: listing.image,
+          observed: listing.observed,
+          observedAt: listing.observedAt,
+          estimatedNet,
+          resaleBasis: basis,
+          marginPercent: basis.resalePrice > 0 ? Math.round((estimatedNet / basis.resalePrice) * 100) : null,
+          marketReference,
+        };
+      });
     });
   }
 
@@ -4583,9 +4641,11 @@ export class ScoutService {
    */
   analytics(options: { days?: number; watchId?: string; marketplace?: Marketplace; negotiations?: boolean } = {}): AnalyticsData {
     const days = Math.max(7, Math.min(180, Math.floor(options.days ?? 30)));
-    const cutoff = new Date(Date.now() - days * 24 * 60 * 60_000).toISOString();
     const watchId = options.watchId ?? null;
     const marketplace = options.marketplace ?? null;
+    const cacheKey = `analytics:${days}:${watchId ?? ''}:${marketplace ?? ''}:${options.negotiations ? 1 : 0}`;
+    return this.cachedRead(cacheKey, 30_000, false, () => {
+    const cutoff = new Date(Date.now() - days * 24 * 60 * 60_000).toISOString();
 
     // Identical relevance/shipping/price semantics to watchAnalytics so the
     // page never counts listings a watch itself would ignore. Driven from the
@@ -4697,6 +4757,7 @@ export class ScoutService {
       aiQuality,
       ...(options.negotiations ? { negotiations: this.negotiationFigures({ watchId, marketplace }) } : {}),
     };
+    });
   }
 
   listingsPage(options: {
@@ -4738,7 +4799,13 @@ export class ScoutService {
     qualifiesOnly?: boolean;
     /** Leave out rows whose stored quick flags include any of these. */
     excludeFlags?: StoredListingFlagName[];
+    /** Internal: skip COUNT(*) when caller does not need pagination totals. */
+    skipTotal?: boolean;
+    /** Internal: skip cross-marketplace duplicate lookup when caller ignores duplicate badges. */
+    skipDuplicates?: boolean;
   } = {}, knownWatches?: Watch[]) {
+    const cacheKey = knownWatches ? null : `listingsPage:${JSON.stringify(options)}`;
+    const compute = () => {
     const freshnessCutoff = new Date(Date.now() - MATCH_VISIBILITY_MS).toISOString();
     const aiFilteredPredicate = 'EXISTS (SELECT 1 FROM listing_relevance r WHERE r.watch_id = wl.watch_id AND r.marketplace = l.marketplace AND r.listing_id = l.listing_id AND (r.relevance_status = \'irrelevant\' OR (r.relevance_status IS NULL AND r.relevant = 0)) AND w.ai_relevance = 1)';
     // The feed shows matches seen in the last 12 h, but listings you marked
@@ -4783,21 +4850,34 @@ export class ScoutService {
       params.push(JSON.stringify([...new Set(options.excludeFlags)]));
     }
     // Rows need only readiness and groups, not the watch-wide typical figures.
-    const watches = new Map((knownWatches ?? this.watches(false, undefined, false)).map((watch) => [watch.id, watch]));
+    const watches = new Map((knownWatches ?? this.cachedWatchesMeta()).map((watch) => [watch.id, watch]));
     // Percent below the typical listingFromRow displays: an own-history or
-    // reference-band typical, or a legacy one once its watch is ready. One
-    // json_each bind keeps a single statement shape for any set of watches.
-    const discountSql = "(CASE WHEN COALESCE(wl.typical_pln, l.typical_pln) > 0 AND (wl.typical_source IN ('own-history', 'reference-band') OR wl.watch_id IN (SELECT value FROM json_each(?))) THEN (COALESCE(wl.typical_pln, l.typical_pln) - l.price_pln) * 100.0 / COALESCE(wl.typical_pln, l.typical_pln) END)";
+    // reference-band typical, or a legacy one once its watch is ready. Skip
+    // json_each completely when all or none of the active watches are ready.
     const usesDiscount = options.minDiscount !== undefined || options.sort === 'discount' || options.sort === 'deal' || options.sort === 'strongest';
-    const readyWatchIdsJson = usesDiscount ? JSON.stringify([...watches.values()].filter((watch) => watch.readiness === 100).map((watch) => watch.id)) : '[]';
-    if (options.minDiscount !== undefined) { predicates.push(`${discountSql} >= ?`); params.push(readyWatchIdsJson, options.minDiscount); }
+    const readyWatchIds = usesDiscount ? [...watches.values()].filter((watch) => watch.readiness === 100).map((watch) => watch.id) : [];
+    const allReady = usesDiscount && watches.size > 0 && readyWatchIds.length === watches.size;
+    const noneReady = usesDiscount && readyWatchIds.length === 0;
+    const discountNeedsParam = usesDiscount && !allReady && !noneReady;
+    const discountSql = allReady
+      ? '(CASE WHEN COALESCE(wl.typical_pln, l.typical_pln) > 0 THEN (COALESCE(wl.typical_pln, l.typical_pln) - l.price_pln) * 100.0 / COALESCE(wl.typical_pln, l.typical_pln) END)'
+      : noneReady
+        ? "(CASE WHEN COALESCE(wl.typical_pln, l.typical_pln) > 0 AND wl.typical_source IN ('own-history', 'reference-band') THEN (COALESCE(wl.typical_pln, l.typical_pln) - l.price_pln) * 100.0 / COALESCE(wl.typical_pln, l.typical_pln) END)"
+        : "(CASE WHEN COALESCE(wl.typical_pln, l.typical_pln) > 0 AND (wl.typical_source IN ('own-history', 'reference-band') OR wl.watch_id IN (SELECT value FROM json_each(?))) THEN (COALESCE(wl.typical_pln, l.typical_pln) - l.price_pln) * 100.0 / COALESCE(wl.typical_pln, l.typical_pln) END)";
+    const readyWatchIdsJson = discountNeedsParam ? JSON.stringify(readyWatchIds) : '';
+    if (options.minDiscount !== undefined) {
+      predicates.push(`${discountSql} >= ?`);
+      if (discountNeedsParam) params.push(readyWatchIdsJson);
+      params.push(options.minDiscount);
+    }
     const where = predicates.join(' AND ');
     // Strongest is compareStrongest in SQL: the tier, then the deepest
     // discount below the typical the row shows (at or above it, or without
     // one, counts as none), then the newest. SQLite sorts NULL lowest, so
     // DESC puts rows without a typical last for discount and deal. Deal (the
     // Overview's Top deals) puts untriaged rows first within a tier.
-    const orderParams: unknown[] = options.sort === 'discount' || options.sort === 'deal' || options.sort === 'strongest' ? [readyWatchIdsJson] : [];
+    const orderNeedsDiscount = options.sort === 'discount' || options.sort === 'deal' || options.sort === 'strongest';
+    const orderParams: unknown[] = orderNeedsDiscount && discountNeedsParam ? [readyWatchIdsJson] : [];
     const orderBy = options.sort === 'strongest'
       ? `COALESCE(wl.deal_strength, 1) DESC, MAX(0, COALESCE(${discountSql}, 0)) DESC, wl.last_seen_at DESC, wl.id DESC`
       : options.sort === 'price'
@@ -4807,9 +4887,14 @@ export class ScoutService {
           : options.sort === 'deal'
             ? `wl.deal_strength DESC, a.decision IS NOT NULL, ${discountSql} DESC, wl.last_seen_at DESC, wl.id DESC`
             : 'wl.last_seen_at DESC, wl.id DESC';
-    const total = Number((this.stmt(`SELECT COUNT(*) AS count FROM listings l JOIN watch_listings wl ON wl.listing_id = l.id JOIN watches w ON w.id = wl.watch_id LEFT JOIN listing_actions a ON a.marketplace = l.marketplace AND a.listing_id = l.listing_id WHERE ${where}`).get(...params) as { count?: number }).count ?? 0);
     const page = Math.max(1, Math.floor(options.page ?? 1));
     const pageSize = Math.max(1, Math.min(500, Math.floor(options.pageSize ?? 200)));
+    const total = options.skipTotal
+      ? 0
+      : Number((this.stmt(`SELECT COUNT(*) AS count FROM listings l JOIN watch_listings wl ON wl.listing_id = l.id JOIN watches w ON w.id = wl.watch_id LEFT JOIN listing_actions a ON a.marketplace = l.marketplace AND a.listing_id = l.listing_id WHERE ${where}`).get(...params) as { count?: number }).count ?? 0);
+    if (!options.skipTotal && total === 0) {
+      return { listings: [], pagination: { page, pageSize, total: 0, hasNext: false } };
+    }
     const rows = this.stmt(`SELECT l.marketplace, l.listing_id, l.title, l.subtitle, l.price_pln, l.typical_pln, l.url, l.image_url, l.condition, l.location, l.shipping_available, l.price_negotiable, l.posted_at, l.refreshed_at, l.promoted, l.seller_type, l.last_seen_at, wl.id AS watch_listing_id, wl.watch_id, wl.first_seen_at AS watch_first_seen_at, wl.last_seen_at AS watch_last_seen_at, wl.typical_pln AS watch_typical_pln, wl.typical_source AS typical_source, wl.variant_key AS variant_key, wl.variant_source AS variant_source, wl.deal_strength AS watch_deal_strength, wl.deal_label AS watch_deal_label, w.name AS watch_name, w.enabled AS watch_enabled, w.archived_at AS watch_archived_at, w.shipping_only AS watch_shipping_only, w.min_price_pln AS watch_min_price_pln, w.max_price_pln AS watch_max_price_pln, w.target_price_pln AS watch_target_price_pln, a.decision AS listing_decision, a.note AS listing_note, a.hidden AS listing_hidden, l.ai_description_verification_json, l.ai_description_verification_at, l.ai_description_verification_status, l.ai_description_verification_error, l.flags_json, l.flags_version, w.query AS watch_query, CASE WHEN ${aiFilteredPredicate} THEN 1 ELSE 0 END AS ai_filtered
       FROM listings l
       JOIN watch_listings wl ON wl.listing_id = l.id
@@ -4818,8 +4903,12 @@ export class ScoutService {
       WHERE ${where}
       ORDER BY ${orderBy} LIMIT ? OFFSET ?`).all(...params, ...orderParams, pageSize, (page - 1) * pageSize) as Array<Record<string, any>>;
     const resale = this.resaleContext();
-    const listings = this.withDuplicates(rows.map((row) => this.listingFromRow(row, watches.get(row.watch_id)?.readiness === 100, watches.get(row.watch_id)?.variantGroups ?? [], resale)));
-    return { listings, pagination: { page, pageSize, total, hasNext: page * pageSize < total } };
+    const mapped = rows.map((row) => this.listingFromRow(row, watches.get(row.watch_id)?.readiness === 100, watches.get(row.watch_id)?.variantGroups ?? [], resale));
+    const listings = options.skipDuplicates ? mapped : this.withDuplicates(mapped);
+    const effectiveTotal = options.skipTotal ? listings.length : total;
+    return { listings, pagination: { page, pageSize, total: effectiveTotal, hasNext: page * pageSize < effectiveTotal } };
+    };
+    return cacheKey ? this.cachedRead(cacheKey, 10_000, true, compute) : compute();
   }
 
   getListings(knownWatches?: Watch[], includeAiFiltered = false) {
@@ -4828,7 +4917,7 @@ export class ScoutService {
 
   listingDetail(key: string, watchId?: string | null): ListingDetail {
     const { marketplace, listingId } = parseListingKey(key);
-    const row = this.stmt(`SELECT l.*, wl.id AS watch_listing_id, wl.watch_id, wl.first_seen_at AS watch_first_seen_at, wl.last_seen_at AS watch_last_seen_at, wl.typical_pln AS watch_typical_pln, wl.typical_source AS typical_source, wl.variant_key AS variant_key, wl.variant_source AS variant_source, wl.deal_strength AS watch_deal_strength, wl.deal_label AS watch_deal_label, w.name AS watch_name, w.query AS watch_query, w.target_price_pln AS watch_target_price_pln, a.decision AS listing_decision, a.note AS listing_note, a.hidden AS listing_hidden, a.updated_at AS action_updated_at
+    const row = this.stmt(`SELECT l.*, wl.id AS watch_listing_id, wl.watch_id, wl.first_seen_at AS watch_first_seen_at, wl.last_seen_at AS watch_last_seen_at, wl.typical_pln AS watch_typical_pln, wl.typical_source AS typical_source, wl.variant_key AS variant_key, wl.variant_source AS variant_source, wl.deal_strength AS watch_deal_strength, wl.deal_label AS watch_deal_label, w.name AS watch_name, w.query AS watch_query, w.target_price_pln AS watch_target_price_pln, w.variant_groups_json AS watch_variant_groups_json, a.decision AS listing_decision, a.note AS listing_note, a.hidden AS listing_hidden, a.updated_at AS action_updated_at
       FROM listings l
       LEFT JOIN watch_listings wl ON wl.listing_id = l.id AND (? IS NULL OR wl.watch_id = ?)
       LEFT JOIN watches w ON w.id = wl.watch_id
@@ -4836,9 +4925,15 @@ export class ScoutService {
       WHERE l.marketplace = ? AND l.listing_id = ? AND (? IS NULL OR wl.watch_id = ?)
       ORDER BY CASE WHEN wl.id IS NOT NULL THEN 0 ELSE 1 END, wl.last_seen_at DESC LIMIT 1`).get(watchId ?? null, watchId ?? null, marketplace, listingId, watchId ?? null, watchId ?? null) as Record<string, any> | undefined;
     if (!row) throw new ServiceError('Listing detail is not available yet', 404);
-    // Only the associated watch's readiness and groups are needed.
-    const watch = row.watch_id != null ? this.watches(true, String(row.watch_id), false)[0] : undefined;
-    const listing = this.listingFromRow(row, watch?.readiness === 100, watch?.variantGroups ?? []);
+    const variantGroups = row.watch_id != null ? parseVariantGroups(row.watch_variant_groups_json) : [];
+    const hasExplicitTypicalSource = row.typical_source === 'own-history' || row.typical_source === 'reference-band';
+    let baselineReady = false;
+    if (row.watch_id != null && !hasExplicitTypicalSource) {
+      const watchIdStr = String(row.watch_id);
+      const cachedWatch = this.cachedWatchesMeta().find((entry) => entry.id === watchIdStr);
+      baselineReady = (cachedWatch ?? this.watches(true, watchIdStr, false)[0])?.readiness === 100;
+    }
+    const listing = this.listingFromRow(row, baselineReady, variantGroups);
     // Split instead of '(? IS NULL OR watch_id = ?)' so the watch-scoped read
     // seeks observations_watch_listing. The unscoped form is exact because
     // observations.watch_id is an enforced foreign key to watches.
@@ -4916,7 +5011,7 @@ export class ScoutService {
       verificationTrace,
       verificationInputHash,
       verificationModel,
-      ...(watch?.variantGroups.length ? { variantGroups: watch.variantGroups } : {}),
+      ...(variantGroups.length ? { variantGroups } : {}),
       duplicates: this.duplicatesByKey([[marketplace, listingId]]).get(`${marketplace}:${listingId}`) ?? [],
     };
   }
@@ -6010,7 +6105,19 @@ export class ScoutService {
     return this.marketWatchVersion(refreshed);
   }
 
+  /** Lightweight id+name list for pickers (WatchDialog) without computing sale bands or listing stats. */
+  marketWatchOptions(): Array<{ id: string; name: string }> {
+    return this.cachedRead('marketWatchOptions', 30_000, false, () =>
+      (this.stmt('SELECT id, name FROM market_watches ORDER BY created_at DESC').all() as Array<{ id: string; name: string }>)
+        .map((row) => ({ id: String(row.id), name: String(row.name) })),
+    );
+  }
+
   marketResearch(options: { page?: number; pageSize?: number; watchId?: string; status?: 'active' | 'ended' | 'superseded' } = {}): MarketResearchData {
+    const page = Math.max(1, Math.floor(options.page ?? 1));
+    const pageSize = Math.max(1, Math.min(400, Math.floor(options.pageSize ?? 100)));
+    const cacheKey = `marketResearch:${page}:${pageSize}:${options.watchId ?? ''}:${options.status ?? ''}`;
+    return this.cachedRead(cacheKey, 15_000, false, () => {
     const watchRows = this.stmt('SELECT * FROM market_watches ORDER BY created_at DESC').all() as WatchRow[];
     const activeVersionIds = watchRows.flatMap((row) => row.active_version_id ? [row.active_version_id] : []);
     const versionRows = activeVersionIds.length
@@ -6021,35 +6128,42 @@ export class ScoutService {
       id: `${row.id}:legacy`, market_watch_id: row.id, query: row.query, included_terms: row.included_terms ?? '', excluded_terms: row.excluded_terms ?? '', location: row.location ?? 'Polska', condition: row.condition ?? 'Any', sources_json: row.sources_json, min_price_pln: row.min_price_pln, max_price_pln: row.max_price_pln, shipping_only: row.shipping_only, typo_variants: row.typo_variants,
     }]));
     const versionFilter = '(ml.version_id = mw.active_version_id OR (mw.active_version_id IS NULL AND ml.version_id IS NULL))';
+    // One grouped scan yields per-watch counts, page-level active/ended counts,
+    // and exact pagination totals for non-superseded queries.
     const watchStats = this.stmt(`SELECT ml.market_watch_id,
-        COUNT(*) AS total,
+        COUNT(*) AS all_total,
+        SUM(CASE WHEN ml.status IN ('active', 'ended') THEN 1 ELSE 0 END) AS total,
         SUM(CASE WHEN ml.status = 'active' THEN 1 ELSE 0 END) AS active,
         SUM(CASE WHEN ml.status = 'ended' THEN 1 ELSE 0 END) AS ended
       FROM market_listings ml
       JOIN market_watches mw ON mw.id = ml.market_watch_id
-      WHERE ml.status IN ('active', 'ended') AND ${versionFilter}
-      GROUP BY ml.market_watch_id`).all() as Array<{ market_watch_id: string; total: number; active: number | null; ended: number | null }>;
+      WHERE ${versionFilter}
+      GROUP BY ml.market_watch_id`).all() as Array<{ market_watch_id: string; all_total: number; total: number | null; active: number | null; ended: number | null }>;
     const statsByWatch = new Map(watchStats.map((stats) => [stats.market_watch_id, stats]));
-    // The raw median of every ended asking price survives only as the page-level
-    // aggregate; watches report the probable-sale band instead.
-    const aggregatePrices = (this.stmt(`SELECT ml.last_price_pln
+    // One pass over ended listings feeds both the page-level median asking
+    // price and each watch's probable-sale band (ended_at IS NOT NULL).
+    const endedRows = this.stmt(`SELECT ml.market_watch_id, ml.last_price_pln, ml.last_seen_at, ml.ended_at, ml.ended_reason
       FROM market_listings ml
       JOIN market_watches mw ON mw.id = ml.market_watch_id
-      WHERE ml.status = 'ended' AND ml.last_price_pln > 0 AND ${versionFilter}${options.watchId ? ' AND ml.market_watch_id = ?' : ''}`).all(...(options.watchId ? [options.watchId] : [])) as Array<{ last_price_pln: number }>).map((item) => Number(item.last_price_pln));
+      WHERE ml.status = 'ended' AND ml.last_price_pln > 0 AND ${versionFilter}`).all() as Array<{ market_watch_id: string; last_price_pln: number; last_seen_at: string; ended_at: string | null; ended_reason: string | null }>;
     const bandComputedAt = nowIso();
-    const endedSampleRows = this.endedSaleBandRows(null);
+    const aggregatePrices: number[] = [];
     const bandSamplesByWatch = new Map<string, MarketBandSample[]>();
     const allBandSamples: MarketBandSample[] = [];
-    for (const item of endedSampleRows) {
-      const sample: MarketBandSample = { price: Number(item.last_price_pln), lastSeenAt: String(item.last_seen_at), endedAt: String(item.ended_at), endedReason: item.ended_reason };
-      const samples = bandSamplesByWatch.get(item.market_watch_id) ?? [];
-      samples.push(sample);
-      bandSamplesByWatch.set(item.market_watch_id, samples);
-      allBandSamples.push(sample);
+    for (const item of endedRows) {
+      const price = Number(item.last_price_pln);
+      if (!options.watchId || item.market_watch_id === options.watchId) aggregatePrices.push(price);
+      if (item.ended_at !== null) {
+        const sample: MarketBandSample = { price, lastSeenAt: String(item.last_seen_at), endedAt: String(item.ended_at), endedReason: item.ended_reason };
+        let samples = bandSamplesByWatch.get(item.market_watch_id);
+        if (!samples) { samples = []; bandSamplesByWatch.set(item.market_watch_id, samples); }
+        samples.push(sample);
+        allBandSamples.push(sample);
+      }
     }
     const watches = watchRows.map((row): MarketWatch => {
       const version = versionsByWatch.get(row.id)!;
-      const counts = statsByWatch.get(row.id) ?? { total: 0, active: null, ended: null };
+      const counts = statsByWatch.get(row.id) ?? { all_total: 0, total: 0, active: null, ended: null };
       return {
         id: row.id, name: row.name, query: version.query, terms: version.included_terms ?? '', excluded: version.excluded_terms ?? '', location: NO_LOCATION_FILTER, condition: version.condition ?? 'Any', sources: parseJson<Marketplace[]>(version.sources_json, []),
         intervalHours: Number(row.interval_hours), minPrice: version.min_price_pln === null || version.min_price_pln === undefined ? null : Number(version.min_price_pln), maxPrice: version.max_price_pln === null || version.max_price_pln === undefined ? null : Number(version.max_price_pln), shippingOnly: Boolean(version.shipping_only), typoVariants: Boolean(version.typo_variants), olxCategory: olxCategoryFromJson(version.olx_category_json), enabled: Boolean(row.enabled), nextScan: Boolean(row.enabled) ? relativeTimeFuture(row.next_scan_at) : 'Paused',
@@ -6057,10 +6171,22 @@ export class ScoutService {
         saleBand: computeSaleBand(bandSamplesByWatch.get(row.id) ?? [], SALE_BAND_WINDOW_DAYS, bandComputedAt),
       };
     });
-    const aggregateCounts = this.stmt(`SELECT SUM(CASE WHEN ml.status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN ml.status = 'ended' THEN 1 ELSE 0 END) AS ended FROM market_listings ml JOIN market_watches mw ON mw.id = ml.market_watch_id WHERE ml.status IN ('active', 'ended') AND ${versionFilter}${options.watchId ? ' AND ml.market_watch_id = ?' : ''}`).get(...(options.watchId ? [options.watchId] : [])) as { active?: number; ended?: number };
+    let aggregateActive = 0;
+    let aggregateEnded = 0;
+    let aggregateAll = 0;
+    if (options.watchId) {
+      const scoped = statsByWatch.get(options.watchId);
+      aggregateActive = Number(scoped?.active ?? 0);
+      aggregateEnded = Number(scoped?.ended ?? 0);
+      aggregateAll = Number(scoped?.all_total ?? 0);
+    } else {
+      for (const stats of statsByWatch.values()) {
+        aggregateActive += Number(stats.active ?? 0);
+        aggregateEnded += Number(stats.ended ?? 0);
+        aggregateAll += Number(stats.all_total ?? 0);
+      }
+    }
 
-    const page = Math.max(1, Math.floor(options.page ?? 1));
-    const pageSize = Math.max(1, Math.min(400, Math.floor(options.pageSize ?? 100)));
     const predicates = [versionFilter];
     const params: unknown[] = [];
     if (options.watchId) { predicates.push('ml.market_watch_id = ?'); params.push(options.watchId); }
@@ -6069,26 +6195,42 @@ export class ScoutService {
     } else if (options.status) {
       predicates.push('ml.status = ?'); params.push(options.status);
     }
-    const total = Number((this.stmt(`SELECT COUNT(*) AS count FROM market_listings ml JOIN market_watches mw ON mw.id = ml.market_watch_id WHERE ${predicates.join(' AND ')}`).get(...params) as { count?: number }).count ?? 0);
-    const rows = this.stmt(`SELECT ml.*, mw.name AS watch_name,
-      (SELECT COUNT(*) FROM market_price_observations mpo WHERE mpo.market_listing_id = ml.id AND (mpo.version_id = ml.version_id OR (ml.version_id IS NULL AND mpo.version_id IS NULL))) AS observations
-      FROM market_listings ml JOIN market_watches mw ON mw.id = ml.market_watch_id
-      WHERE ${predicates.join(' AND ')}
-      ORDER BY CASE ml.status WHEN 'ended' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, COALESCE(ml.ended_at, ml.last_seen_at) DESC
-      LIMIT ? OFFSET ?`).all(...params, pageSize, (page - 1) * pageSize) as Array<Record<string, any>>;
+    const total = options.status === 'superseded'
+      ? Number((this.stmt(`SELECT COUNT(*) AS count FROM market_listings ml JOIN market_watches mw ON mw.id = ml.market_watch_id WHERE ${predicates.join(' AND ')}`).get(...params) as { count?: number }).count ?? 0)
+      : options.status === 'active'
+        ? aggregateActive
+        : options.status === 'ended'
+          ? aggregateEnded
+          : aggregateAll;
+    const rows = total === 0
+      ? []
+      : this.stmt(`SELECT ml.*, mw.name AS watch_name
+          FROM market_listings ml JOIN market_watches mw ON mw.id = ml.market_watch_id
+          WHERE ${predicates.join(' AND ')}
+          ORDER BY CASE ml.status WHEN 'ended' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, COALESCE(ml.ended_at, ml.last_seen_at) DESC
+          LIMIT ? OFFSET ?`).all(...params, pageSize, (page - 1) * pageSize) as Array<Record<string, any>>;
+    const obsCountByListing = new Map<number, number>();
+    if (rows.length) {
+      const countStmt = this.stmt('SELECT COUNT(*) AS count FROM market_price_observations WHERE market_listing_id = ? AND version_id IS ?');
+      for (const row of rows) {
+        const id = Number(row.id);
+        obsCountByListing.set(id, Number((countStmt.get(id, row.version_id ?? null) as { count?: number } | undefined)?.count ?? 0));
+      }
+    }
     const listings = rows.map((row): MarketTrackedListing => ({
       id: Number(row.id), marketWatchId: row.market_watch_id, watchName: row.watch_name, marketplace: row.marketplace, listingId: row.listing_id,
       title: row.title, url: row.url, image: row.image_url ?? '', firstPrice: Number(row.first_price_pln), lastPrice: Number(row.last_price_pln), lowestPrice: Number(row.lowest_price_pln),
       priceChangePercent: Number(row.first_price_pln) > 0 ? ((Number(row.last_price_pln) - Number(row.first_price_pln)) / Number(row.first_price_pln)) * 100 : 0,
-      firstSeenAt: row.first_seen_at, lastSeenAt: row.last_seen_at, endedAt: row.ended_at, status: row.status, availabilityStatus: row.availability_status ?? null, endedReason: row.ended_reason ?? null, missingScans: Number(row.missing_scans), observations: Number(row.observations),
+      firstSeenAt: row.first_seen_at, lastSeenAt: row.last_seen_at, endedAt: row.ended_at, status: row.status, availabilityStatus: row.availability_status ?? null, endedReason: row.ended_reason ?? null, missingScans: Number(row.missing_scans), observations: obsCountByListing.get(Number(row.id)) ?? 0,
       snapshotStatus: row.snapshot_status ?? null,
     }));
     return {
       watches,
       listings,
-      aggregates: { overallMedianPrice: aggregatePrices.length ? median(aggregatePrices) : null, endedCount: Number(aggregateCounts?.ended ?? 0), activeCount: Number(aggregateCounts?.active ?? 0), saleBand: computeSaleBand(options.watchId ? bandSamplesByWatch.get(options.watchId) ?? [] : allBandSamples, SALE_BAND_WINDOW_DAYS, bandComputedAt) },
+      aggregates: { overallMedianPrice: aggregatePrices.length ? median(aggregatePrices) : null, endedCount: aggregateEnded, activeCount: aggregateActive, saleBand: computeSaleBand(options.watchId ? bandSamplesByWatch.get(options.watchId) ?? [] : allBandSamples, SALE_BAND_WINDOW_DAYS, bandComputedAt) },
       pagination: { page, pageSize, total, hasNext: page * pageSize < total },
     };
+    });
   }
 
   /** Ended research listings (active series only) that may feed probable-sale bands. */
@@ -6625,6 +6767,7 @@ export class ScoutService {
 
   /** `withCounts: false` skips the run counts (every `requests` is 0) for callers that only read status. */
   getConnectors(withCounts = true): Connector[] {
+    return this.cachedRead(`connectors:${withCounts ? 1 : 0}`, 10_000, false, () => {
     const webhookConfigured = Boolean(this.getSetting('discord_webhook'));
     const ntfyConfigured = Boolean(this.ntfyConfig());
     // Latest row per source comes from one indexed lookup per connector and
@@ -6651,6 +6794,7 @@ export class ScoutService {
         : 'Idle';
       return { ...definition, status, detail: last.message || (status === 'OK' ? 'Last run completed' : 'Waiting for a run'), lastSuccess: relativeTime(last.last_success), requests: Number(last.source_count), latency: duration(last.started_at, last.finished_at) };
     });
+    });
   }
 
   /**
@@ -6665,45 +6809,66 @@ export class ScoutService {
    */
   dashboard(options: { top?: number; listings?: 'none' } = {}): DashboardData {
     const top = typeof options.top === 'number' && Number.isInteger(options.top) && options.top >= 1 && options.top <= 50 ? options.top : null;
-    // The widget (top set) only needs the watches for its deals, not their figures.
-    const watches = top === null ? this.getWatches() : this.watches(false, undefined, false);
-    const listings = top === null && options.listings === 'none' ? [] : this.getListings(watches, true);
-    const lastScan = parseJson<{ at?: string }>(this.getSetting('last_scan'), {});
-    return {
-      watches: top === null ? watches : [],
-      listings: top === null ? listings : widgetDeals(listings, top),
-      connectors: top === null ? this.getConnectors() : [],
-      stats: {
-        watching: watches.reduce((count, watch) => count + (watch.enabled ? 1 : 0), 0),
-        ...this.dashboardStats(watches),
-      },
-      lastScan: relativeTime(lastScan.at),
-      lastScanTime: timeOnly(lastScan.at),
-    };
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const todayIso = today.toISOString();
+    const needsListings = !(top === null && options.listings === 'none');
+    const cacheKey = `dashboard:${top ?? 'all'}:${options.listings ?? 'full'}:${todayIso}`;
+    return this.cachedRead(cacheKey, 10_000, needsListings, () => {
+      // The widget (top set) only needs the watches for its deals, not their figures.
+      const watches = top === null ? this.getWatches() : this.cachedWatchesMeta();
+      const listings = needsListings ? this.getListings(watches, true) : [];
+      const lastScan = parseJson<{ at?: string }>(this.getSetting('last_scan'), {});
+      return {
+        watches: top === null ? watches : [],
+        listings: top === null ? listings : widgetDeals(listings, top),
+        connectors: top === null ? this.getConnectors() : [],
+        stats: {
+          watching: watches.reduce((count, watch) => count + (watch.enabled ? 1 : 0), 0),
+          ...this.dashboardStats(todayIso),
+        },
+        lastScan: relativeTime(lastScan.at),
+        lastScanTime: timeOnly(lastScan.at),
+      };
+    });
   }
 
   /**
-   * The dashboard's feed counters: the totals of the 12 h feed lists they
-   * open, counted by listingsPage itself, so each matches its list.
-   * - `strongDeals`: Strong and above (deal strength 3+), the Strong+
-   *   filter's rows, kept by AI relevance filtering;
-   * - `newToday`: kept rows posted since local midnight, not merely bumped
-   *   or re-seen today (OLX refreshes keep old offers at the top of
-   *   "newest"); sources without a posting time fall back to when the watch
-   *   first saw the listing;
-   * - `aiFiltered`: the rows AI relevance filtering judged irrelevant,
-   *   hidden ones included, as Listings' AI view shows them.
-   * The first two count visible (not hidden) rows only.
+   * The dashboard's feed counters: computed in one SQL pass using the exact
+   * same predicates as listingsPage so each counter matches its filtered view
+   * without running three full feed queries + resale/duplicate enrichment.
    */
-  private dashboardStats(watches: Watch[]) {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const count = (options: NonNullable<Parameters<ScoutService['listingsPage']>[0]>) =>
-      this.listingsPage({ visibility: 'visible', ...options, page: 1, pageSize: 1 }, watches).pagination.total;
+  private dashboardStats(todayIso: string) {
+    const freshnessCutoff = new Date(Date.now() - MATCH_VISIBILITY_MS).toISOString();
+    const row = this.stmt(`SELECT
+        COALESCE(SUM(CASE WHEN is_irrelevant = 0 AND is_visible = 1 AND arrived_today = 1 THEN 1 ELSE 0 END), 0) AS new_today,
+        COALESCE(SUM(CASE WHEN is_irrelevant = 0 AND is_visible = 1 AND deal_strength >= 3 THEN 1 ELSE 0 END), 0) AS strong_deals,
+        COALESCE(SUM(CASE WHEN is_irrelevant = 1 THEN 1 ELSE 0 END), 0) AS ai_filtered
+      FROM (
+        SELECT
+          COALESCE(wl.deal_strength, 1) AS deal_strength,
+          CASE WHEN COALESCE(a.hidden, 0) = 0 THEN 1 ELSE 0 END AS is_visible,
+          CASE WHEN julianday(COALESCE(l.posted_at, wl.first_seen_at, wl.last_seen_at)) >= julianday(?) THEN 1 ELSE 0 END AS arrived_today,
+          CASE WHEN EXISTS (
+            SELECT 1 FROM listing_relevance r
+            WHERE r.watch_id = wl.watch_id AND r.marketplace = l.marketplace AND r.listing_id = l.listing_id
+              AND (r.relevance_status = 'irrelevant' OR (r.relevance_status IS NULL AND r.relevant = 0))
+              AND w.ai_relevance = 1
+          ) THEN 1 ELSE 0 END AS is_irrelevant
+        FROM watch_listings wl
+        JOIN listings l ON l.id = wl.listing_id
+        JOIN watches w ON w.id = wl.watch_id
+        LEFT JOIN listing_actions a ON a.marketplace = l.marketplace AND a.listing_id = l.listing_id
+        WHERE w.archived_at IS NULL
+          AND wl.last_seen_at > ?
+          AND (w.shipping_only = 0 OR (l.marketplace = 'Vinted' OR l.shipping_available = 1))
+          AND (w.min_price_pln IS NULL OR l.price_pln >= w.min_price_pln)
+          AND (w.max_price_pln IS NULL OR l.price_pln <= w.max_price_pln)
+      )`).get(todayIso, freshnessCutoff) as { new_today?: number; strong_deals?: number; ai_filtered?: number } | undefined;
     return {
-      newToday: count({ aiFiltered: 'exclude', arrivedSince: today.toISOString() }),
-      strongDeals: count({ aiFiltered: 'exclude', minStrength: 3 }),
-      aiFiltered: count({ aiFiltered: 'only', visibility: 'all' }),
+      newToday: Number(row?.new_today ?? 0),
+      strongDeals: Number(row?.strong_deals ?? 0),
+      aiFiltered: Number(row?.ai_filtered ?? 0),
     };
   }
 
@@ -7755,7 +7920,8 @@ export class ScoutService {
     this.stmt('DELETE FROM jev_fuzzy_cache WHERE checked_at < ?').run(new Date(Date.now() - JEV_FUZZY_CACHE_DAYS * 24 * 60 * 60_000).toISOString());
     this.appLog.prune();
     this.stmt('DELETE FROM description_verification_cache WHERE checked_at < ?').run(new Date(Date.now() - DESCRIPTION_VERDICT_REUSE_MS).toISOString());
-    this.stmt('DELETE FROM connector_runs WHERE started_at < ?').run(cutoff);
+    const connectorRunsCutoff = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+    this.stmt('DELETE FROM connector_runs WHERE started_at < ?').run(connectorRunsCutoff);
     this.connectorRunCountCache = null;
     this.stmt('DELETE FROM scans WHERE started_at < ?').run(cutoff);
     this.stmt('DELETE FROM notification_deliveries WHERE created_at < ?').run(cutoff);
@@ -7765,6 +7931,7 @@ export class ScoutService {
     this.stmt("DELETE FROM market_watch_versions WHERE closed_at IS NOT NULL AND closed_at < ? AND id NOT IN (SELECT active_version_id FROM market_watches WHERE active_version_id IS NOT NULL)").run(cutoff);
     this.stmt('DELETE FROM listings WHERE last_seen_at < ? AND NOT EXISTS (SELECT 1 FROM observations WHERE observations.listing_id = listings.id)').run(cutoff);
     this.setSetting('last_prune', nowIso());
+    optimizeDatabase(this.db, { incrementalVacuumPages: 2000 });
   }
 
   /** Testing hook: clear every cached AI result so the next scan re-evaluates. */

@@ -74,7 +74,14 @@ export function WatchDialog({
   const [variantGroupsAuto, setVariantGroupsAuto] = useState(initialWatch ? Boolean(initialWatch.variantGroupsAuto) : true);
   const [suggesting, setSuggesting] = useState(false);
   const [suggestionNote, setSuggestionNote] = useState<string | null>(null);
-  const [referenceOptions, setReferenceOptions] = useState<MarketWatch[]>([]);
+  const [referenceOptions, setReferenceOptions] = useState<Array<{ id: string; name: string }>>([]);
+  // Editing a watch that already uses advanced settings opens them.
+  const [moreOpen, setMoreOpen] = useState(() => Boolean(initialWatch && (
+    initialWatch.condition !== "Any" || initialWatch.sellerType || initialWatch.olxCategory || initialWatch.ignorePromoted
+    || initialWatch.typoVariants || initialWatch.variantGroups.length || initialWatch.referenceMarketWatchId
+    || initialWatch.exactUrls.length || initialWatch.sensitivity !== 1 || Object.keys(initialWatch.sourceIntervals ?? {}).length
+    || initialWatch.verificationChecks?.length
+  )) || Boolean(preset?.verificationChecks?.length));
   const [referenceMarketWatchId, setReferenceMarketWatchId] = useState(initialWatch?.referenceMarketWatchId ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,13 +129,14 @@ export function WatchDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    let active = true;
-    // Only the research watch list is used; it does not depend on the page size.
-    api.marketResearch({ pageSize: 1 }).then((result) => {
-      if (active) setReferenceOptions(result.watches);
+    if (!moreOpen) return;
+    const controller = new AbortController();
+    // Lightweight id+name list loaded lazily only when "More options" is expanded.
+    api.marketWatchOptions(controller.signal).then((result) => {
+      setReferenceOptions(result.watches);
     }).catch(() => { /* the fallback-baseline select stays empty; core dialog works without it */ });
-    return () => { active = false; };
-  }, []);
+    return () => controller.abort();
+  }, [moreOpen]);
   const submit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
@@ -230,13 +238,6 @@ export function WatchDialog({
       setSuggesting(false);
     }
   };
-  // Editing a watch that already uses advanced settings opens them.
-  const [moreOpenByDefault] = useState(() => Boolean(initialWatch && (
-    initialWatch.condition !== "Any" || initialWatch.sellerType || initialWatch.olxCategory || initialWatch.ignorePromoted
-    || initialWatch.typoVariants || initialWatch.variantGroups.length || initialWatch.referenceMarketWatchId
-    || initialWatch.exactUrls.length || initialWatch.sensitivity !== 1 || Object.keys(initialWatch.sourceIntervals ?? {}).length
-    || initialWatch.verificationChecks?.length
-  )) || Boolean(preset?.verificationChecks?.length));
   const cleanVariantGroups = variantGroups
     .map((group) => ({ ...group, label: group.label.trim(), terms: group.terms.trim() }))
     .filter((group) => group.label && group.terms);
@@ -345,7 +346,11 @@ export function WatchDialog({
             <input type="checkbox" checked={shippingOnly} onChange={(event) => setShippingOnly(event.target.checked)} />
             <strong>Require shipping</strong>
           </label>
-          <details className="modal-more" open={moreOpenByDefault}>
+          <details
+            className="modal-more"
+            open={moreOpen}
+            onToggle={(event) => setMoreOpen(event.currentTarget.open)}
+          >
             <summary>More options</summary>
             <div className="field-row">
               <label className="field-label">

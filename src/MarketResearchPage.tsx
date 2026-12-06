@@ -108,8 +108,12 @@ export default function MarketResearchPage({
     }
   }, [onToast, page, selectedWatch, status]);
 
-  useEffect(() => { void load(true); }, [load]);
-  useEffect(() => { if (refreshKey) void load(false); }, [load, refreshKey]);
+  const prevRefreshKey = useRef(refreshKey);
+  useEffect(() => {
+    const isLiveRefresh = refreshKey !== prevRefreshKey.current;
+    prevRefreshKey.current = refreshKey;
+    void load(!isLiveRefresh);
+  }, [load, refreshKey]);
 
   const withBusy = async (watch: MarketWatch, action: () => Promise<void>) => {
     setBusyIds((current) => new Set(current).add(watch.id));

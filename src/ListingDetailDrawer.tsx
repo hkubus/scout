@@ -115,9 +115,9 @@ export default function ListingDetailDrawer({
   const discount = discountDisplay(currentListing);
 
   useEffect(() => {
-    let active = true;
-    api.flips().then((result) => { if (active) setFeePresets(result.feePresets); }).catch(() => { /* estimates fall back to the default presets */ });
-    return () => { active = false; };
+    const controller = new AbortController();
+    api.feePresets(controller.signal).then((result) => { setFeePresets(result.feePresets); }).catch(() => { /* estimates fall back to the default presets */ });
+    return () => controller.abort();
   }, []);
 
   const addFlip = async () => {

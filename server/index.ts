@@ -11,14 +11,14 @@ import { listings as seedListings, watches as seedWatches } from '../src/data';
 import { MARKETPLACE_SEARCH_SORTS, validateSearchUrl } from './marketplaces';
 import { debugApiEnabled, ScoutDebug } from './debug';
 import { buildImprovementExport, improvementContext, improvementExportStream } from './improvementExport';
-import { backupDatabase, openDatabase, seedDatabase, startWalCheckpointer } from './db';
+import { backupDatabase, openDatabase, optimizeDatabase, seedDatabase, startWalCheckpointer } from './db';
 import { buildDiscordEmbed } from './notifications';
 import { compressApiResponse } from './compression';
 import { ScoutLogController } from './request-log';
 import { apiTokenCredentialId, bearerToken, clearedSessionCookie, isProtectedRoute, isSameOriginRequest, loadAuthConfig, matchesApiToken, parseCookies, SESSION_COOKIE, sessionCookie, SessionStore, trustProxySetting, verifyPassword } from './auth';
 import { CONSENT_PATH, isConnectedAppToken, isOAuthRoute, mcpChallenge, OAuthStore, registerOAuthRoutes } from './oauth';
 import { isAllowedHost, isCrossSiteBrowserRequest, isPubliclyBoundHost, mcpRateClass, RateLimiter, rateLimitKey, secretProblem, securityHeaders } from './security';
-import { FlipStore, MAX_FLIP_PHOTO_BYTES, MAX_FLIP_PHOTOS, enrichFlipsWithMarketReference } from './flips';
+import { FlipStore, MAX_FLIP_PHOTO_BYTES, MAX_FLIP_PHOTOS } from './flips';
 import { FLIP_CHANNELS, LISTING_CHANNELS, LISTING_CONDITIONS, PARCEL_SIZES } from '../src/profit';
 import { dashboardListingsParam, dashboardTopParam, ScoutService, ServiceError } from './service';
 import { LISTING_VERIFICATION_FILTERS } from './deals';
@@ -681,7 +681,8 @@ const flipFields = {
 };
 const flipIdParams = z.object({ id: z.coerce.number().int().positive() });
 
-app.get('/api/flips', async () => enrichFlipsWithMarketReference(flips.list(), externalPrice));
+app.get('/api/flips', async () => flips.listEnriched(externalPrice));
+app.get('/api/flips/fee-presets', async () => ({ feePresets: flips.feePresets() }));
 app.get('/api/flips/opportunities', async (request, reply) => {
   const parsed = z.object({ limit: z.coerce.number().int().min(1).max(30).optional().default(12) }).strict().safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'Invalid flip opportunities limit' });
@@ -854,6 +855,7 @@ const marketWatchInput = z.object({
   olxCategory: olxCategoryInput.nullable().optional().default(null),
 }).refine((value) => value.minPrice === null || value.maxPrice === null || value.minPrice <= value.maxPrice, { message: 'Minimum price cannot exceed maximum price', path: ['maxPrice'] });
 
+app.get('/api/market-watches/options', async () => ({ watches: service.marketWatchOptions() }));
 app.get('/api/market-watches', async (request, reply) => {
   const parsed = z.object({ page: z.coerce.number().int().min(1).optional(), pageSize: z.coerce.number().int().min(1).max(400).optional(), watchId: z.string().trim().min(1).max(160).optional(), status: z.enum(['active', 'ended', 'superseded']).optional() }).strict().safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'Invalid research history pagination' });
@@ -1211,6 +1213,9 @@ const sseHeartbeat = setInterval(() => {
 const sessionPurge = setInterval(() => {
   if (auth.enabled) sessions.purgeExpired();
 }, 60 * 60_000);
+const dbMaintenance = setInterval(() => {
+  optimizeDatabase(db, { incrementalVacuumPages: 1000 });
+}, 3 * 60 * 60_000);
 
 // Periodic runtime diagnostics: RSS vs heapUsed distinguishes file-backed
 // growth (mmap/page cache) from real heap retention, and the discard counts
@@ -1227,7 +1232,7 @@ const diagnosticsInterval = setInterval(() => {
 // Stop the timers first so no scheduler tick starts a scan (or a Chromium) while
 // shutting down; the final closeBrowser refuses relaunches and is time-bounded,
 // so the checkpoint and db.close() always run.
-app.addHook('onClose', async () => { clearInterval(scheduler); clearInterval(sseHeartbeat); clearInterval(diagnosticsInterval); clearInterval(sessionPurge); externalPrice?.close(); debug?.close(); for (const client of clients) client.end(); await service.closeBrowser({ final: true }); await checkpointer?.stop(); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* best-effort */ } db.close(); });
+app.addHook('onClose', async () => { clearInterval(scheduler); clearInterval(sseHeartbeat); clearInterval(diagnosticsInterval); clearInterval(sessionPurge); clearInterval(dbMaintenance); externalPrice?.close(); debug?.close(); for (const client of clients) client.end(); await service.closeBrowser({ final: true }); await checkpointer?.stop(); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* best-effort */ } db.close(); });
 let shuttingDown = false;
 const shutdown = async (signal: string) => {
   if (shuttingDown) return;

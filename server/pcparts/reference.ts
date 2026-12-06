@@ -251,6 +251,12 @@ export function baselinesOf(db: DB, key: string): Map<string, BaselineRow> {
   return new Map(rows.map((r) => [r.cond_group, r]));
 }
 
+export function baselineFor(db: DB, key: string, cond: string): BaselineRow | null {
+  return db.$client
+    .query<BaselineRow, [string, string]>(`SELECT ${BASELINE_COLS} FROM baselines WHERE product_key = ? AND cond_group = ?`)
+    .get(key, cond);
+}
+
 export function position(
   price: number | null,
   b: { p25: number | null; median: number | null; p75: number | null },
@@ -331,16 +337,36 @@ function excludedReason(r: ListingLookupRow): string | null {
 }
 
 function lookupListingRow(db: DB, ref: ListingRef): ListingLookupRow | null {
-  const sql = `SELECT e.id, e.product_key, e.unit_price, e.price_value, e.price_type, e.excluded,
+  // Query listings + current classification + correction directly to avoid double-joining corrections.
+  const select = `SELECT l.id,
+      COALESCE(r.product_key, c.product_key, l.fallback_key) AS product_key,
+      l.price_value / MAX(COALESCE(r.quantity, c.quantity, 1), 1) AS unit_price,
+      l.price_value, l.price_type,
+      CASE
+        WHEN COALESCE(r.product_key, c.product_key) IN (${OFF_TYPE_KEYS.map((k) => `'${k}'`).join(", ")}) THEN 1
+        WHEN r.exclude IS NOT NULL THEN r.exclude
+        WHEN l.price_value IS NULL OR l.price_value <= 1 THEN 1
+        WHEN l.price_type IN ('exchange', 'free') THEN 1
+        WHEN c.not_sale_prob >= ${config.excludeProb} THEN 1
+        WHEN c.bundle_prob >= ${config.excludeProb} THEN 1
+        ELSE 0
+      END AS excluded,
       r.exclude AS manual_exclude,
-      ${COND_GROUP_SQL.replace(/\bcondition\b/g, "e.condition")} AS cond_group
-    FROM listing_effective e
-    LEFT JOIN corrections r ON r.listing_id = e.id`;
+      CASE
+        WHEN COALESCE(r.condition, c.condition, CASE l.olx_state WHEN 'new' THEN 'new_open' WHEN 'used' THEN 'used_working' WHEN 'damaged' THEN 'broken' END) IN ('new_sealed','new_open') THEN 'new'
+        WHEN COALESCE(r.condition, c.condition, CASE l.olx_state WHEN 'new' THEN 'new_open' WHEN 'used' THEN 'used_working' WHEN 'damaged' THEN 'broken' END) IN ('used_issues','broken') THEN 'damaged'
+        ELSE 'used'
+      END AS cond_group
+    FROM listings l
+    LEFT JOIN classifications c ON c.listing_id = l.id AND c.is_current = 1
+    LEFT JOIN corrections r ON r.listing_id = l.id`;
   if (ref.by === "id") {
-    return db.$client.query<ListingLookupRow, [number]>(`${sql} WHERE e.id = ?`).get(ref.id);
+    return db.$client.query<ListingLookupRow, [number]>(`${select} WHERE l.id = ?`).get(ref.id);
   }
   return db.$client
-    .query<ListingLookupRow, [string]>(`${sql} WHERE ${URL_TOKEN_SQL} = ? ORDER BY e.id DESC LIMIT 1`)
+    .query<ListingLookupRow, [string]>(
+      `${select} WHERE instr(l.url, '-ID') > 0 AND substr(l.url, instr(l.url, '-ID') + 3) = ? ORDER BY l.id DESC LIMIT 1`,
+    )
     .get(`${ref.token}.html`);
 }
 
@@ -362,9 +388,13 @@ export interface ExternalPriceSource {
   lookup(request: ExternalPriceRequest, signal?: AbortSignal): Promise<ExternalPriceLookupResult>;
   /** Optional synchronous lookup for local SQLite sources (used by resale/flips enrichment). */
   lookupSync?(request: ExternalPriceRequest): ExternalPriceLookupResult;
+  /** Optional lightweight freshness token so callers can cache derived views safely. */
+  cacheKey?(): string;
   status(): ExternalPriceSettings;
   close?(): void;
 }
+
+const LOOKUP_CACHE_MAX = 512;
 
 /**
  * Local SQLite price reference backed directly by the pcparts database (no HTTP hop).
@@ -378,6 +408,8 @@ export class LocalPcpartsSource implements ExternalPriceSource {
   private lastError: string | null;
   private lastOkAt: string | null = null;
   private readonly now: () => number;
+  private lookupCacheVersion = "";
+  private readonly lookupCache = new Map<string, ExternalPriceLookupResult>();
 
   constructor(opts: {
     db?: DB | null;
@@ -397,6 +429,24 @@ export class LocalPcpartsSource implements ExternalPriceSource {
   /** Expose the underlying DB for read-only market routes (2.8). */
   get database(): DB | null {
     return this.db;
+  }
+
+  /** Reuse the memoized Freshness instance across HTTP routes instead of re-querying every request. */
+  get freshness(): Freshness | null {
+    return this.fresh;
+  }
+
+  cacheKey(): string {
+    if (!this.db || !this.fresh) return "unavailable";
+    try {
+      const epoch = readEpoch(this.db.$client);
+      if (epoch.epoch > 0) return `${epoch.epoch}|${epoch.statsVersion}|${this.fresh.catalogVersion()}`;
+      const tc = Number(this.db.$client.query<{ tc: number }, []>("SELECT total_changes() AS tc").get()?.tc ?? 0);
+      const dv = Number(this.db.$client.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? 0);
+      return `0:${tc}:${dv}|${this.fresh.catalogVersion()}`;
+    } catch {
+      return "error";
+    }
   }
 
   status(): ExternalPriceSettings {
@@ -447,7 +497,33 @@ export class LocalPcpartsSource implements ExternalPriceSource {
       return { external: null, note: this.lastError ?? "pcparts database unavailable" };
     }
     try {
+      const version = this.cacheKey();
+      const cacheable = version !== "error" && version !== "unavailable";
+      if (cacheable && version !== this.lookupCacheVersion) {
+        this.lookupCache.clear();
+        this.lookupCacheVersion = version;
+      }
+      const reqKey = cacheable
+        ? `${request.key?.trim() ?? ""}\u0000${request.listingKey?.trim() ?? ""}\u0000${request.title?.trim() ?? ""}\u0000${request.price ?? ""}`
+        : "";
+      if (cacheable) {
+        const hit = this.lookupCache.get(reqKey);
+        if (hit) {
+          this.lookupCache.delete(reqKey);
+          this.lookupCache.set(reqKey, hit);
+          this.lastOkAt = new Date(this.now()).toISOString();
+          this.lastError = null;
+          return hit;
+        }
+      }
       const result = this.lookupInternal(request);
+      if (cacheable) {
+        if (this.lookupCache.size >= LOOKUP_CACHE_MAX) {
+          const oldest = this.lookupCache.keys().next().value;
+          if (oldest !== undefined) this.lookupCache.delete(oldest);
+        }
+        this.lookupCache.set(reqKey, result);
+      }
       this.lastOkAt = new Date(this.now()).toISOString();
       this.lastError = null;
       return result;
@@ -569,7 +645,7 @@ export class LocalPcpartsSource implements ExternalPriceSource {
   ): ExternalPriceLookupResult {
     const { key, cond, price, minSamples } = ctx;
     const gate = bandGate(minSamples);
-    const row = baselinesOf(db, key).get(cond);
+    const row = baselineFor(db, key, cond);
     const asking = row ? band(row.ask_n, row.ask_kept_n, row.ask_p25, row.ask_median, row.ask_p75, gate) : EMPTY_BAND();
     const probableSale = row
       ? band(row.sold_n, row.sold_kept_n, row.sold_p25, row.sold_median, row.sold_p75, gate)

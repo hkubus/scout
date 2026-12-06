@@ -74,8 +74,12 @@ export default function AnalyticsPage({
     }
   }, [days, marketplace, onToast, watchId]);
 
-  useEffect(() => { void load(true); }, [load]);
-  useEffect(() => { if (refreshKey) void load(false); }, [load, refreshKey]);
+  const prevRefreshKey = useRef(refreshKey);
+  useEffect(() => {
+    const isLiveRefresh = refreshKey !== prevRefreshKey.current;
+    prevRefreshKey.current = refreshKey;
+    void load(!isLiveRefresh);
+  }, [load, refreshKey]);
 
   const watchOptions = useMemo(
     () => [{ value: "All", label: "All watches" }, ...watches.map((watch) => ({ value: watch.id, label: watch.name }))],

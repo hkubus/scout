@@ -52,9 +52,9 @@ export function useChartCursor(n: number, toIndex: (px: number, plotW: number, p
     const py = e.clientY - rect.top - margin.top;
     const plotW = rect.width - margin.left - margin.right;
     const plotH = rect.height - margin.top - margin.bottom;
-    if (px < -8 || px > plotW + 8) return setActive(null);
+    if (px < -8 || px > plotW + 8) return setActive((prev) => (prev === null ? prev : null));
     const i = toIndex(px, plotW, py, plotH);
-    if (i >= 0) setActive({ i, via: "pointer" });
+    if (i >= 0) setActive((prev) => (prev?.i === i && prev.via === "pointer" ? prev : { i, via: "pointer" }));
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!n) return;

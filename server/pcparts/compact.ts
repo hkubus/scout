@@ -150,6 +150,87 @@ export function compactObservations(db: DB, opts: CompactOptions = {}): CompactR
   return res;
 }
 
+export type PruneHistoryOptions = {
+  /** Actually delete rows; default false (dry-run report only). */
+  apply?: boolean;
+  /** Rows deleted per short transaction to keep WAL locks bounded (default 5000). */
+  batchSize?: number;
+  /** Stop after this many batches per table (default unlimited). */
+  maxBatches?: number;
+  /** Days of zero-cost local/reuse jev_calls rows to retain (default 7). */
+  localCallKeepDays?: number;
+  /** Days of paid/failed jev_calls rows to retain (default 30). */
+  callKeepDays?: number;
+};
+
+export type PruneHistoryResult = {
+  apply: boolean;
+  deadClassifications: number;
+  oldJevCalls: number;
+  complete: boolean;
+  ms: number;
+};
+
+/**
+ * Prune superseded classification rows (`is_current = 0`) and old `jev_calls`
+ * rows in bounded transactions so pcparts.sqlite does not grow without bound.
+ * Keeps all current classifications (`is_current = 1`) and recent spend/failure logs.
+ */
+export function pruneHistory(db: DB, opts: PruneHistoryOptions = {}): PruneHistoryResult {
+  const sqlite = db.$client;
+  const apply = !!opts.apply;
+  const batchSize = Math.max(100, Math.floor(opts.batchSize ?? 5000));
+  const maxBatches = opts.maxBatches !== undefined ? Math.max(1, Math.floor(opts.maxBatches)) : Number.POSITIVE_INFINITY;
+  const localDays = Math.max(1, Math.floor(opts.localCallKeepDays ?? 7));
+  const callDays = Math.max(localDays, Math.floor(opts.callKeepDays ?? 30));
+  const t0 = performance.now();
+
+  const localCutoff = new Date(Date.now() - localDays * 86_400_000).toISOString().slice(0, 10);
+  const callCutoff = new Date(Date.now() - callDays * 86_400_000).toISOString().slice(0, 10);
+
+  if (!apply) {
+    const deadClassifications =
+      sqlite.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM classifications WHERE is_current = 0").get()?.n ?? 0;
+    const oldJevCalls =
+      sqlite
+        .query<{ n: number }, [string, string]>(
+          "SELECT COUNT(*) AS n FROM jev_calls WHERE day < ?1 OR (cost = 0 AND ok = 1 AND day < ?2)",
+        )
+        .get(callCutoff, localCutoff)?.n ?? 0;
+    return { apply: false, deadClassifications, oldJevCalls, complete: true, ms: Math.round(performance.now() - t0) };
+  }
+
+  const delCls = sqlite.query<unknown, [number]>(
+    "DELETE FROM classifications WHERE id IN (SELECT id FROM classifications WHERE is_current = 0 LIMIT ?)",
+  );
+  const delCalls = sqlite.query<unknown, [string, string, number]>(
+    "DELETE FROM jev_calls WHERE id IN (SELECT id FROM jev_calls WHERE day < ?1 OR (cost = 0 AND ok = 1 AND day < ?2) LIMIT ?3)",
+  );
+
+  let deadClassifications = 0;
+  let oldJevCalls = 0;
+  let complete = true;
+
+  for (let b = 0; b < maxBatches; b++) {
+    const deleted = sqlite.transaction(() => delCls.run(batchSize).changes).immediate();
+    deadClassifications += deleted;
+    if (deleted < batchSize) break;
+    if (b + 1 === maxBatches) complete = false;
+  }
+
+  for (let b = 0; b < maxBatches; b++) {
+    const deleted = sqlite.transaction(() => delCalls.run(callCutoff, localCutoff, batchSize).changes).immediate();
+    oldJevCalls += deleted;
+    if (deleted < batchSize) break;
+    if (b + 1 === maxBatches) complete = false;
+  }
+
+  if (deadClassifications > 0 || oldJevCalls > 0) {
+    checkpointDb(db, "PASSIVE");
+  }
+  return { apply: true, deadClassifications, oldJevCalls, complete, ms: Math.round(performance.now() - t0) };
+}
+
 // ---------------------------------------------------------------------------
 // Expand: the reverse, before an older worker or raw-SQL readers get the database
 

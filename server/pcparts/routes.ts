@@ -58,15 +58,26 @@ function ratio4(v: number): number {
   return Math.round(v * 10_000) / 10_000;
 }
 
-function getPcpartsMeta(db: DB) {
-  const fresh = new Freshness(db);
+function listingStatusCounts(db: DB): { active: number; sold: number; total: number } {
+  const rows = db.$client
+    .query<{ status: string; n: number }, []>("SELECT status, COUNT(*) AS n FROM listings GROUP BY status")
+    .all();
+  let active = 0;
+  let sold = 0;
+  let total = 0;
+  for (const r of rows) {
+    const n = Number(r.n ?? 0);
+    total += n;
+    if (r.status === "active") active = n;
+    else if (r.status === "sold") sold = n;
+  }
+  return { active, sold, total };
+}
+
+function getPcpartsMeta(db: DB, fresh: Freshness) {
   const snap = fresh.snapshot();
   const meta = fresh.meta(snap, false);
-  const counts = db.$client
-    .query<{ active: number; total: number }, []>(
-      "SELECT SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, COUNT(*) AS total FROM listings",
-    )
-    .get();
+  const counts = listingStatusCounts(db);
   const productsCount =
     db.$client.query<{ n: number }, []>("SELECT COUNT(DISTINCT product_key) AS n FROM baselines").get()?.n ?? 0;
   return {
@@ -75,15 +86,14 @@ function getPcpartsMeta(db: DB) {
     catalogVersion: catalogVersion(),
     latestSweep: snap.latest,
     dataSweeps: snap.dataSweeps,
-    listingsActive: Number(counts?.active ?? 0),
-    listingsTotal: Number(counts?.total ?? 0),
+    listingsActive: counts.active,
+    listingsTotal: counts.total,
     productsCount: Number(productsCount),
     subcats: SUBCATS.map((s) => ({ slug: s.slug, name: s.name, lotPriced: Boolean(s.lotPriced) })),
   };
 }
 
-function getPcpartsMarket(db: DB, cond: string) {
-  const fresh = new Freshness(db);
+function getPcpartsMarket(db: DB, fresh: Freshness, cond: string) {
   const snap = fresh.snapshot();
   const meta = fresh.meta(snap, false);
 
@@ -130,13 +140,7 @@ function getPcpartsMarket(db: DB, cond: string) {
         }))
     : [];
 
-  const totals = db.$client
-    .query<{ active: number; probableSales: number }, []>(
-      `SELECT SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
-              SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END) AS probableSales
-         FROM listings`,
-    )
-    .get();
+  const totals = listingStatusCounts(db);
 
   const dailyFlow = db.$client
     .query<{ day: string; active_n: number; new_n: number; sold_n: number }, []>(
@@ -160,8 +164,8 @@ function getPcpartsMarket(db: DB, cond: string) {
     meta,
     cond,
     totals: {
-      activeListings: Number(totals?.active ?? 0),
-      probableSales: Number(totals?.probableSales ?? 0),
+      activeListings: totals.active,
+      probableSales: totals.sold,
       trackedProducts:
         db.$client.query<{ n: number }, []>("SELECT COUNT(DISTINCT product_key) AS n FROM baselines").get()?.n ?? 0,
     },
@@ -173,9 +177,9 @@ function getPcpartsMarket(db: DB, cond: string) {
 
 function getPcpartsProducts(
   db: DB,
+  fresh: Freshness,
   opts: { subcat?: string; cond: string; q?: string; limit: number },
 ) {
-  const fresh = new Freshness(db);
   const snap = fresh.snapshot();
   const meta = fresh.meta(snap, false);
 
@@ -248,8 +252,7 @@ function getPcpartsProducts(
   };
 }
 
-function getPcpartsProductDetail(db: DB, key: string, cond: string) {
-  const fresh = new Freshness(db);
+function getPcpartsProductDetail(db: DB, fresh: Freshness, key: string, cond: string) {
   const snap = fresh.snapshot();
   const meta = fresh.meta(snap, false);
 
@@ -337,8 +340,7 @@ function getPcpartsProductDetail(db: DB, key: string, cond: string) {
   };
 }
 
-function getPcpartsSupply(db: DB, subcat?: string) {
-  const fresh = new Freshness(db);
+function getPcpartsSupply(db: DB, fresh: Freshness, subcat?: string) {
   const snap = fresh.snapshot();
   const meta = fresh.meta(snap, false);
 
@@ -407,10 +409,36 @@ export function registerPcpartsRoutes(app: FastifyInstance, source: LocalPcparts
     error: source ? source.status().lastError ?? "PC-parts database unavailable" : null,
   });
 
+  // Epoch-keyed response cache: pcparts data only changes when the worker bumps data_epoch/statsVersion.
+  const routeCache = new Map<string, unknown>();
+  let routeCacheVersion = "";
+  const ROUTE_CACHE_MAX = 128;
+  const cached = <T>(key: string, compute: () => T): T => {
+    const version = source?.cacheKey() ?? "";
+    if (version !== routeCacheVersion) {
+      routeCache.clear();
+      routeCacheVersion = version;
+    }
+    if (routeCache.has(key)) {
+      const value = routeCache.get(key) as T;
+      routeCache.delete(key);
+      routeCache.set(key, value);
+      return value;
+    }
+    const value = compute();
+    if (routeCache.size >= ROUTE_CACHE_MAX) {
+      const oldest = routeCache.keys().next().value;
+      if (oldest !== undefined) routeCache.delete(oldest);
+    }
+    routeCache.set(key, value);
+    return value;
+  };
+  const freshnessFor = (db: DB) => source?.freshness ?? new Freshness(db);
+
   app.get("/api/pcparts/meta", async () => {
     const db = source?.database;
     if (!db) return unavailable();
-    return { available: true, ...getPcpartsMeta(db) };
+    return cached("meta", () => ({ available: true, ...getPcpartsMeta(db, freshnessFor(db)) }));
   });
 
   app.get("/api/pcparts/market", async (request, reply) => {
@@ -418,7 +446,10 @@ export function registerPcpartsRoutes(app: FastifyInstance, source: LocalPcparts
     if (!db) return unavailable();
     const parsed = z.object({ cond: COND_ENUM.default("used") }).safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid cond parameter" });
-    return { available: true, ...getPcpartsMarket(db, parsed.data.cond) };
+    return cached(`market:${parsed.data.cond}`, () => ({
+      available: true,
+      ...getPcpartsMarket(db, freshnessFor(db), parsed.data.cond),
+    }));
   });
 
   app.get("/api/pcparts/products", async (request, reply) => {
@@ -433,7 +464,11 @@ export function registerPcpartsRoutes(app: FastifyInstance, source: LocalPcparts
       })
       .safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid query parameters" });
-    return { available: true, ...getPcpartsProducts(db, parsed.data) };
+    const { subcat, cond, q, limit } = parsed.data;
+    return cached(`products:${subcat ?? ""}:${cond}:${q ?? ""}:${limit}`, () => ({
+      available: true,
+      ...getPcpartsProducts(db, freshnessFor(db), parsed.data),
+    }));
   });
 
   app.get("/api/pcparts/products/:key", async (request, reply) => {
@@ -442,7 +477,10 @@ export function registerPcpartsRoutes(app: FastifyInstance, source: LocalPcparts
     const params = z.object({ key: z.string().trim().min(2).max(160) }).safeParse(request.params);
     const query = z.object({ cond: COND_ENUM.default("used") }).safeParse(request.query);
     if (!params.success || !query.success) return reply.code(400).send({ error: "Invalid product key or cond" });
-    return { available: true, ...getPcpartsProductDetail(db, params.data.key, query.data.cond) };
+    return cached(`product:${params.data.key}:${query.data.cond}`, () => ({
+      available: true,
+      ...getPcpartsProductDetail(db, freshnessFor(db), params.data.key, query.data.cond),
+    }));
   });
 
   app.get("/api/pcparts/supply", async (request, reply) => {
@@ -450,6 +488,10 @@ export function registerPcpartsRoutes(app: FastifyInstance, source: LocalPcparts
     if (!db) return unavailable();
     const parsed = z.object({ subcat: z.string().trim().max(40).optional() }).safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid subcat parameter" });
-    return { available: true, ...getPcpartsSupply(db, parsed.data.subcat || undefined) };
+    const subcat = parsed.data.subcat || undefined;
+    return cached(`supply:${subcat ?? ""}`, () => ({
+      available: true,
+      ...getPcpartsSupply(db, freshnessFor(db), subcat),
+    }));
   });
 }

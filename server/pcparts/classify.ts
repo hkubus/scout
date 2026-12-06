@@ -563,12 +563,15 @@ export class RepostIndex {
   /** Load classifications added since the last refresh. Returns how many rows were read. */
   refresh(): number {
     const version = catalogVersion();
-    const rows = this.db.$client
-      .query<ReuseRow, [number]>(`SELECT ${REUSE_COLUMNS}, l.title, l.description FROM classifications c
+    const stmt = this.db.$client.query<ReuseRow & { title: string; description: string }, [number]>(
+      `SELECT ${REUSE_COLUMNS}, l.title, l.description FROM classifications c
         JOIN listings l ON l.id = c.listing_id
-        WHERE c.is_current = 1 AND c.id > ? ORDER BY c.id`)
-      .all(this.lastId) as (ReuseRow & { title: string; description: string })[];
-    for (const r of rows) {
+        WHERE c.is_current = 1 AND c.id > ? ORDER BY c.id`,
+    );
+    // Stream via iterate() instead of materializing ~83k full descriptions into an array.
+    let count = 0;
+    for (const r of stmt.iterate(this.lastId)) {
+      count++;
       this.lastId = Math.max(this.lastId, r.id);
       if (!JEV_SUBCATS.includes(r.subcat)) continue;
       const key = repostKey(r.title, r.description);
@@ -580,7 +583,7 @@ export class RepostIndex {
       if (existing && !isCatalogStale(existing, version)) continue;
       this.byKey.set(key, src);
     }
-    return rows.length;
+    return count;
   }
 
   /** Register a listing we have just classified, so later copies in the same run are free. */
@@ -624,6 +627,15 @@ export function repostIndex(db: DB): RepostIndex {
     indexes.set(db, idx);
   }
   return idx;
+}
+
+/** Drop the cached repost index so idle daemon sleeps don't retain tens of MB of V8 heap. */
+export function clearRepostIndex(db: DB): void {
+  const idx = indexes.get(db);
+  if (idx) {
+    idx.byKey.clear();
+    indexes.delete(db);
+  }
 }
 
 /** The classification `l` may copy, if its text was already classified and the price still fits. */
@@ -790,16 +802,16 @@ export function reuseClassification(db: DB, l: ClassifyListing, source: ReuseSou
     isCurrent: true,
     createdAt: isoNow(),
   };
-  writeClassification(db, row);
-  recordReuse(db, l.id, source);
+  writeClassification(db, row, () => recordReuse(db, l.id, source));
   return { cost: 0, usedPhotos: source.usedPhotos, needsReview: source.needsReview, reused: true };
 }
 
-function writeClassification(db: DB, row: NewClassification): number {
+function writeClassification(db: DB, row: NewClassification, also?: () => void): number {
   let id = 0;
   db.transaction((tx) => {
     tx.update(classifications).set({ isCurrent: false }).where(and(eq(classifications.listingId, row.listingId), eq(classifications.isCurrent, true))).run();
     id = tx.insert(classifications).values(row).returning({ id: classifications.id }).get()?.id ?? 0;
+    also?.();
   });
   return id;
 }
@@ -854,8 +866,7 @@ export async function classifyListing(
           isCurrent: true,
           createdAt: isoNow(),
         };
-        const id = writeClassification(db, row);
-        recordLocal(db, l.id);
+        const id = writeClassification(db, row, () => recordLocal(db, l.id));
         opts.index?.add(l, row, id);
         return { cost: 0, usedPhotos: false, needsReview, reused: false, local: true };
       }
@@ -941,8 +952,12 @@ export async function classifyPending(db: DB, opts: ClassifyOptions = {}): Promi
   index?.refresh();
   const { primary, deferred } = index ? partitionReposts(pending, index) : { primary: pending, deferred: [] as ClassifyListing[] };
 
+  // Budget: read spentToday once at batch start and track in-process spend to avoid
+  // querying SUM(cost) on jev_calls 400 times per batch (refreshing on market day rollover).
+  let budgetDay = marketDay();
+  let spentAcc = spentToday(db, budgetDay);
   log.info(
-    `jev: ${pending.length} listing(s) pending (${deferred.length} repost duplicate(s) waiting for the first copy), spent today $${spentToday(db).toFixed(4)} of $${cap}`,
+    `jev: ${pending.length} listing(s) pending (${deferred.length} repost duplicate(s) waiting for the first copy), spent today $${spentAcc.toFixed(4)} of $${cap}`,
   );
 
   // Budget: the cap is enforced against completed calls *plus* calls in flight, so concurrent
@@ -950,14 +965,21 @@ export async function classifyPending(db: DB, opts: ClassifyOptions = {}): Promi
   let reserved = 0;
   let estimate = opts.costEstimateUsd ?? 0.0002;
   const reserve = (): number | null => {
-    const spent = spentToday(db);
-    if (spent + reserved + estimate > cap) return null;
+    const today = marketDay();
+    if (today !== budgetDay) {
+      budgetDay = today;
+      spentAcc = spentToday(db, today);
+    }
+    if (spentAcc + reserved + estimate > cap) return null;
     reserved += estimate;
     return estimate;
   };
   const release = (taken: number, actual: number | null) => {
     reserved -= taken;
-    if (actual !== null) estimate = 0.8 * estimate + 0.2 * actual;
+    if (actual !== null) {
+      spentAcc += actual;
+      estimate = 0.8 * estimate + 0.2 * actual;
+    }
   };
   // Writes (classifications, and the spend rows of failed calls) since the last epoch bump.
   let unannounced = 0;

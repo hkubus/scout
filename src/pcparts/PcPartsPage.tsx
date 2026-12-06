@@ -100,6 +100,7 @@ export default function PcPartsPage() {
   const [cond, setCond] = useState<CondParam>("used");
   const [subcat, setSubcat] = useState<string>("");
   const [search, setSearch] = useState<string>("");
+  const [debouncedSearch, setDebouncedSearch] = useState<string>("");
   const [selectedKey, setSelectedKey] = useState<string | null>(initialProduct);
 
   const [meta, setMeta] = useState<PcpartsMeta | null>(null);
@@ -107,6 +108,11 @@ export default function PcPartsPage() {
   const [products, setProducts] = useState<ProductsData | null>(null);
   const [detail, setDetail] = useState<ProductDetailData | null>(null);
   const [supply, setSupply] = useState<SupplyData | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -117,32 +123,60 @@ export default function PcPartsPage() {
     return () => controller.abort();
   }, []);
 
+  // Fire each tab's request in parallel with meta (only skip once meta explicitly reports unavailable).
+  const unavailable = meta !== null && !meta.available;
+
   useEffect(() => {
-    if (!meta?.available) return;
+    if (unavailable || tab !== "market") return;
     const controller = new AbortController();
-    if (tab === "market") {
-      void api
-        .pcpartsMarket(cond, controller.signal)
-        .then((res) => setMarket(res as unknown as MarketData))
-        .catch(() => {});
-    } else if (tab === "prices") {
-      void api
-        .pcpartsProducts({ subcat: subcat || undefined, cond, q: search || undefined, limit: 200 }, controller.signal)
-        .then((res) => setProducts(res as unknown as ProductsData))
-        .catch(() => {});
-    } else if (tab === "supply") {
-      void api
-        .pcpartsSupply(subcat || undefined, controller.signal)
-        .then((res) => setSupply(res as unknown as SupplyData))
-        .catch(() => {});
-    } else if (tab === "product" && selectedKey) {
-      void api
-        .pcpartsProduct(selectedKey, cond, controller.signal)
-        .then((res) => setDetail(res as unknown as ProductDetailData))
-        .catch(() => {});
-    }
+    void api
+      .pcpartsMarket(cond, controller.signal)
+      .then((res) => {
+        const data = res as unknown as MarketData & { available?: boolean };
+        if (data.available !== false) setMarket(data);
+      })
+      .catch(() => {});
     return () => controller.abort();
-  }, [meta?.available, tab, cond, subcat, search, selectedKey]);
+  }, [unavailable, tab, cond]);
+
+  useEffect(() => {
+    if (unavailable || tab !== "prices") return;
+    const controller = new AbortController();
+    void api
+      .pcpartsProducts({ subcat: subcat || undefined, cond, q: debouncedSearch || undefined, limit: 200 }, controller.signal)
+      .then((res) => {
+        const data = res as unknown as ProductsData & { available?: boolean };
+        if (data.available !== false) setProducts(data);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [unavailable, tab, cond, subcat, debouncedSearch]);
+
+  useEffect(() => {
+    if (unavailable || tab !== "supply") return;
+    const controller = new AbortController();
+    void api
+      .pcpartsSupply(subcat || undefined, controller.signal)
+      .then((res) => {
+        const data = res as unknown as SupplyData & { available?: boolean };
+        if (data.available !== false) setSupply(data);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [unavailable, tab, subcat]);
+
+  useEffect(() => {
+    if (unavailable || tab !== "product" || !selectedKey) return;
+    const controller = new AbortController();
+    void api
+      .pcpartsProduct(selectedKey, cond, controller.signal)
+      .then((res) => {
+        const data = res as unknown as ProductDetailData & { available?: boolean };
+        if (data.available !== false) setDetail(data);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [unavailable, tab, selectedKey, cond]);
 
   const openProduct = (key: string) => {
     setSelectedKey(key);

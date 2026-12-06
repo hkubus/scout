@@ -143,8 +143,9 @@ export function resolveTitle(title: string, opts: ResolveOptions = {}): ResolveR
   const types: CatalogType[] = subcat ? [subcat] : CATALOG_TYPES;
 
   const perType = types.map((type) => {
-    const detail = titleMatchDetail(type, title);
-    const scored = scoreEntries(type, title).map((s) => ({ type, s }));
+    const rawScored = scoreEntries(type, title);
+    const detail = titleMatchDetail(type, title, rawScored);
+    const scored = rawScored.map((s) => ({ type, s }));
     return { type, detail, scored, confidence: confidenceOf(detail.reason, detail.id) };
   });
   const toCandidate = (type: CatalogType, id: string, name: string, score: number): ResolveCandidate => ({

@@ -150,12 +150,66 @@ export function migrationLogLine(path: string, before: number, after: number, ms
   return `[db] upgraded ${path}: applied ${n} migration${n === 1 ? "" : "s"} (${before} -> ${after}) in ${(ms / 1000).toFixed(1)} s`;
 }
 
+const PERF_INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+  {
+    name: "jev_calls_failed_at",
+    sql: "CREATE INDEX IF NOT EXISTS `jev_calls_failed_at` ON `jev_calls` (`at`, `listing_id`) WHERE `ok` = 0;",
+  },
+  {
+    name: "classifications_current_id",
+    sql: "CREATE INDEX IF NOT EXISTS `classifications_current_id` ON `classifications` (`id`) WHERE `is_current` = 1;",
+  },
+  {
+    name: "baselines_cond_subcat_ask",
+    sql: "CREATE INDEX IF NOT EXISTS `baselines_cond_subcat_ask` ON `baselines` (`cond_group`, `subcat`, `ask_n` DESC);",
+  },
+  {
+    name: "baselines_cond_ask",
+    sql: "CREATE INDEX IF NOT EXISTS `baselines_cond_ask` ON `baselines` (`cond_group`, `ask_n` DESC);",
+  },
+  {
+    name: "product_daily_key_cond_day",
+    sql: "CREATE INDEX IF NOT EXISTS `product_daily_key_cond_day` ON `product_daily` (`product_key`, `cond_group`, `day`);",
+  },
+  {
+    name: "subcat_daily_subcat_day",
+    sql: "CREATE INDEX IF NOT EXISTS `subcat_daily_subcat_day` ON `subcat_daily` (`subcat`, `day`);",
+  },
+  {
+    name: "listings_status_user",
+    sql: "CREATE INDEX IF NOT EXISTS `listings_status_user` ON `listings` (`status`, `user_id`) WHERE `status` = 'active';",
+  },
+  {
+    name: "corrections_product_key",
+    sql: "CREATE INDEX IF NOT EXISTS `corrections_product_key` ON `corrections` (`product_key`) WHERE `product_key` IS NOT NULL;",
+  },
+  {
+    name: "observations_listing_payload_id",
+    sql: "CREATE INDEX IF NOT EXISTS `observations_listing_payload_id` ON `observations` (`listing_id`, `id` DESC) WHERE `kind` IN ('new', 'change', 'reappeared');",
+  },
+  {
+    name: "listings_url_token",
+    sql: "CREATE INDEX IF NOT EXISTS `listings_url_token` ON `listings` (substr(`url`, instr(`url`, '-ID') + 3)) WHERE instr(`url`, '-ID') > 0;",
+  },
+];
+
+function missingPerfIndexes(sqlite: SqliteDatabase): ReadonlyArray<{ name: string; sql: string }> {
+  const existing = new Set(
+    sqlite
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index'")
+      .all()
+      .map((r) => r.name),
+  );
+  return PERF_INDEXES.filter((idx) => !existing.has(idx.name));
+}
+
 export function ensureSchema(_db: DB, sqlite: SqliteDatabase, opts: OpenDbOptions = {}): void {
   const migrationsDir = opts.migrationsDir ?? config.migrationsDir;
   const state = schemaState(sqlite, migrationsDir);
   const pending = state.applied === null || state.applied < state.migrations;
   const viewStale = opts.force || !state.viewCurrent;
-  if (!pending && !viewStale) return;
+  const missingIdx = opts.readOnly ? [] : missingPerfIndexes(sqlite);
+  if (!pending && !viewStale && !missingIdx.length) return;
 
   if (opts.readOnly) {
     const what = pending
@@ -180,6 +234,14 @@ export function ensureSchema(_db: DB, sqlite: SqliteDatabase, opts: OpenDbOption
         .transaction(() => {
           sqlite.exec("DROP VIEW IF EXISTS listing_effective;");
           sqlite.exec(sql);
+        })
+        .immediate();
+    }
+    const toCreate = pending ? missingPerfIndexes(sqlite) : missingIdx;
+    if (toCreate.length) {
+      sqlite
+        .transaction(() => {
+          for (const idx of toCreate) sqlite.exec(idx.sql);
         })
         .immediate();
     }
@@ -209,8 +271,16 @@ export function openDb(path = config.dbPath, opts: OpenDbOptions = {}): DB {
   } else if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
   }
+  const existedBeforeOpen = path !== ":memory:" && existsSync(path) && statSync(path).size > 0;
   const sqlite = new SqliteDatabase(path, opts.readOnly ? { readonly: true } : { create: true });
   try {
+    if (!opts.readOnly && path !== ":memory:" && !existedBeforeOpen) {
+      try {
+        sqlite.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      } catch {
+        // best-effort on fresh databases
+      }
+    }
     applyPragmas(sqlite, opts);
     const db = createDrizzleDb(sqlite);
     ensureSchema(db, sqlite, opts);
@@ -234,6 +304,29 @@ export function closeCachedDb(): void {
 export function optimizeDb(db: DB, analysisLimit = 400): void {
   db.$client.exec(`PRAGMA analysis_limit = ${Math.max(1, Math.round(analysisLimit))};`);
   db.$client.exec("PRAGMA optimize;");
+}
+
+/** Release unused SQLite page-cache memory back to the allocator (ideal before idle sleeps). */
+export function shrinkMemory(db: DB): void {
+  try {
+    db.$client.exec("PRAGMA shrink_memory;");
+  } catch {
+    // best-effort
+  }
+}
+
+/** Return up to `pages` freelist pages to the OS when incremental auto_vacuum is enabled. */
+export function incrementalVacuum(db: DB, pages = 2000): boolean {
+  try {
+    const mode = Number(pragmaValue(db.$client, "auto_vacuum") ?? 0);
+    if (mode !== 2) return false;
+    const n = Math.max(1, Math.round(pages));
+    db.$client.exec(`PRAGMA incremental_vacuum(${n});`);
+    return true;
+  } catch (e) {
+    if (isBusyError(e)) return false;
+    throw e;
+  }
 }
 
 export function checkpointDb(db: DB, mode: "PASSIVE" | "FULL" | "TRUNCATE" = "TRUNCATE"): boolean {

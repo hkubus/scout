@@ -1,6 +1,7 @@
-import { bumpEpoch, checkpointDb, config, describeConfig, openDb, optimizeDb, validateConfig, type DB } from "./index";
-import { classifyPending, spentToday, type ClassifyOptions, type ClassifyResult } from "./classify";
-import { isLocalClassifierAvailable } from "./localClassifier";
+import { bumpEpoch, catalogVersion, checkpointDb, config, describeConfig, incrementalVacuum, openDb, optimizeDb, readEpoch, shrinkMemory, validateConfig, type DB } from "./index";
+import { classifyPending, clearRepostIndex, spentToday, type ClassifyOptions, type ClassifyResult } from "./classify";
+import { compactObservations, pruneHistory } from "./compact";
+import { isLocalClassifierAvailable, unloadLocalClassifier } from "./localClassifier";
 import { runSweep, type SweepResult } from "./crawler";
 import { acquireWorkerLock, defaultLockPath, type WorkerLock } from "./lock";
 import { formatDuration, log } from "./log";
@@ -210,8 +211,23 @@ export function startDaemon(db: DB, opts: DaemonOptions = {}): DaemonHandle {
       failures = 0;
       statsSoon(true); // always recompute stats after a sweep
       try {
+        const pruned = pruneHistory(db, { apply: true, maxBatches: 25 });
+        if (pruned.deadClassifications || pruned.oldJevCalls) {
+          log.info("post-sweep prune", {
+            deadClassifications: pruned.deadClassifications,
+            oldJevCalls: pruned.oldJevCalls,
+            complete: pruned.complete,
+            ms: pruned.ms,
+          });
+        }
+        const compacted = compactObservations(db, { apply: true, maxBatches: 25 });
+        if (compacted.compacted) {
+          log.info("post-sweep compact", { compacted: compacted.compacted, complete: compacted.complete, ms: compacted.ms });
+        }
+        incrementalVacuum(db, 2000);
         deps.optimize(db);
         if (!checkpointDb(db)) log.debug("wal checkpoint deferred (a reader held the WAL)");
+        shrinkMemory(db);
       } catch (e) {
         log.warn("post-sweep maintenance failed", { error: (e as Error)?.message ?? String(e) });
       }
@@ -221,14 +237,32 @@ export function startDaemon(db: DB, opts: DaemonOptions = {}): DaemonHandle {
   const classifyLoop = async () => {
     let idle = 0;
     let warnedNoKey = false;
+    let lastIdleKey: string | null = null;
+    let lastIdleAt = 0;
+    const customClassify = opts.deps?.classifyPending !== undefined;
+    const releaseIdleMemory = async () => {
+      clearRepostIndex(db);
+      await unloadLocalClassifier();
+      shrinkMemory(db);
+    };
     while (!ac.signal.aborted) {
       if (!config.openrouterKey && !isLocalClassifierAvailable()) {
         if (!warnedNoKey) {
           log.warn("classification disabled — OPENROUTER_API_KEY is not set and no local ONNX model found");
           warnedNoKey = true;
         }
+        await releaseIdleMemory();
         await deps.sleep(10 * 60_000, ac.signal);
         continue;
+      }
+      // When already idle and neither the DB epoch nor catalog changed, skip scanning
+      // listings every 5 minutes (still re-check every 30 min for 24h failure retries).
+      if (!customClassify && idle > 0 && lastIdleKey !== null) {
+        const currentKey = `${readEpoch(db.$client).epoch}|${catalogVersion()}`;
+        if (currentKey === lastIdleKey && deps.now() - lastIdleAt < 30 * 60_000) {
+          await deps.sleep(idleBackoffMs(idle), ac.signal);
+          continue;
+        }
       }
       let r: ClassifyResult;
       const task = (async () => deps.classifyPending(db, { limit: 400, subcats: opts.subcats, signal: ac.signal }))();
@@ -249,7 +283,8 @@ export function startDaemon(db: DB, opts: DaemonOptions = {}): DaemonHandle {
 
       if (r.stoppedBy === "signal") return;
       if (r.stoppedBy === "budget") {
-        // The cap resets at midnight Europe/Warsaw: sleeping until then beats polling every 3 min.
+        // The cap resets at midnight Europe/Warsaw: release model/index RAM before sleeping.
+        await releaseIdleMemory();
         const ms = msUntilNextMarketDay(deps.now()) + 60_000;
         log.warn("jev: daily budget reached — pausing classification", {
           spent: Number(spentToday(db).toFixed(4)),
@@ -258,18 +293,25 @@ export function startDaemon(db: DB, opts: DaemonOptions = {}): DaemonHandle {
         });
         await deps.sleep(ms, ac.signal);
         idle = 0;
+        lastIdleKey = null;
         continue;
       }
       if (r.stoppedBy === "auth") {
+        await releaseIdleMemory();
         log.error("jev: authentication/billing problem — pausing classification for 30m");
         await deps.sleep(30 * 60_000, ac.signal);
         continue;
       }
       if (r.processed === 0) {
         idle++;
+        lastIdleKey = `${readEpoch(db.$client).epoch}|${catalogVersion()}`;
+        lastIdleAt = deps.now();
+        // Queue drained: release ONNX session, RepostIndex, and SQLite cache pages until next sweep.
+        if (idle === 1) await releaseIdleMemory();
         await deps.sleep(idleBackoffMs(idle), ac.signal); // backpressure: no busy loop on an empty queue
       } else {
         idle = 0;
+        lastIdleKey = null;
         statsSoon();
         await deps.sleep(250, ac.signal); // let the DB breathe between batches
       }

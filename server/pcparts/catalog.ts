@@ -207,8 +207,8 @@ export function productKeyFor(type: CatalogType, entryId: string) {
 export function findEntry(productKey: string): (CatalogEntry & { type: CatalogType }) | undefined {
   const [type, id] = productKey.split(":") as [string, string | undefined];
   if (!CATALOG_TYPES.includes(type as CatalogType) || !id) return undefined;
-  const e = loadCatalog(type as CatalogType).entries.find((x) => x.id === id);
-  return e ? { ...e, type: type as CatalogType } : undefined;
+  const model = entryIndex(type as CatalogType).byId.get(id);
+  return model ? { ...model.entry, type: type as CatalogType } : undefined;
 }
 
 /** One entry per line: diff-friendly and easy to hand-edit. */
@@ -691,7 +691,11 @@ type EntryIndex = {
   byNum: Map<string, EntryModel[]>;
   /** entries with no model number (Radeon VII, TITAN RTX) matched by name only */
   numberless: EntryModel[];
+  /** numbered entries that declare marketing aliases */
+  withAliases: EntryModel[];
   byId: Map<string, EntryModel>;
+  /** catalog index order for deterministic tie-breaking */
+  order: Map<string, number>;
 };
 
 /** Built once per catalog read (read() returns a new catalog object only when a file changed). */
@@ -703,19 +707,23 @@ function entryIndex(type: CatalogType): EntryIndex {
   if (hit && hit.catalog === catalog) return hit.index;
   const byNum = new Map<string, EntryModel[]>();
   const numberless: EntryModel[] = [];
+  const withAliases: EntryModel[] = [];
   const byId = new Map<string, EntryModel>();
-  for (const e of catalog.entries) {
+  const order = new Map<string, number>();
+  catalog.entries.forEach((e, idx) => {
     const m = entryModelOf(type, e);
     byId.set(e.id, m);
+    order.set(e.id, idx);
     if (!m.num) {
       numberless.push(m);
-      continue;
+      return;
     }
+    if (e.aliases?.length) withAliases.push(m);
     const list = byNum.get(m.num) ?? [];
     list.push(m);
     byNum.set(m.num, list);
-  }
-  const index: EntryIndex = { byNum, numberless, byId };
+  });
+  const index: EntryIndex = { byNum, numberless, withAliases, byId, order };
   indexCache.set(type, { catalog, index });
   return index;
 }
@@ -798,14 +806,18 @@ function hasAlias(e: CatalogEntry, norm: string): boolean {
 export type ShortlistItem = { entry: CatalogEntry; score: number };
 
 const mentionsCache = new Map<string, Mention[]>();
-const MENTIONS_CACHE_MAX = 2000;
+const MENTIONS_CACHE_MAX = 1000;
+// Only memoize short title-sized strings; full listing descriptions (up to 16 KB)
+// rarely repeat across calls and would otherwise pin tens of MB in V8 heap.
+const MENTIONS_CACHE_MAX_LEN = 300;
 
 function mentionsFor(type: CatalogType, text: string): Mention[] {
+  if (text.length > MENTIONS_CACHE_MAX_LEN) return scanMentions(type, text);
   const key = `${type}\u0000${text}`;
   const hit = mentionsCache.get(key);
   if (hit) return hit;
   const ms = scanMentions(type, text);
-  if (mentionsCache.size > MENTIONS_CACHE_MAX) mentionsCache.clear();
+  if (mentionsCache.size >= MENTIONS_CACHE_MAX) mentionsCache.clear();
   mentionsCache.set(key, ms);
   return ms;
 }
@@ -835,9 +847,9 @@ export function scoreEntries(type: CatalogType, fullText: string): ShortlistItem
     }
   }
   for (const e of index.numberless) if (hasAlias(e.entry, norm)) bump(e.entry.id, W_ALIAS);
-  for (const [, list] of index.byNum) {
+  for (const e of index.withAliases) {
     // alias hits (marketing names) score even without a number mention
-    for (const e of list) if (e.entry.aliases?.length && hasAlias(e.entry, norm)) bump(e.entry.id, W_ALIAS);
+    if (hasAlias(e.entry, norm)) bump(e.entry.id, W_ALIAS);
   }
 
   const out: ShortlistItem[] = [];
@@ -847,7 +859,7 @@ export function scoreEntries(type: CatalogType, fullText: string): ShortlistItem
     out.push({ entry, score });
   }
   // Catalog order breaks exact ties, so the same catalog always gives the same shortlist.
-  const order = new Map(loadCatalog(type).entries.map((e, i) => [e.id, i]));
+  const order = index.order;
   return out.sort((a, b) => b.score - a.score || (order.get(a.entry.id) ?? 0) - (order.get(b.entry.id) ?? 0));
 }
 
@@ -881,9 +893,9 @@ const TITLE_VRAM = /(?<![\w.])(\d{1,2})\s?(?:gb|g)(?![\w])/g;
  * title states exactly one of them anywhere, that entry is the match (on the snapshot: 304 of 506
  * GPU ties resolved, 301 of 302 labelled ones agreeing with the effective key).
  */
-export function titleMatchDetail(type: CatalogType, fullTitle: string): TitleMatchDetail {
+export function titleMatchDetail(type: CatalogType, fullTitle: string, preScored?: ShortlistItem[]): TitleMatchDetail {
   const title = matchText(fullTitle);
-  const scored = scoreEntries(type, title);
+  const scored = preScored ?? scoreEntries(type, title);
   if (!scored.length) return { id: null, reason: "no_mentions" };
   const exact = scored.filter((s) => s.score >= EXACT_MIN);
   const [top, second] = exact;

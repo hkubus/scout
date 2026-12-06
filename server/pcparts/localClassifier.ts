@@ -181,12 +181,27 @@ type LoadedRuntime = {
   validBySubcat: Record<string, Int32Array>;
   fallbackValid: Int32Array;
   tokenizer: (text: string, opts: Record<string, unknown>) => { input_ids: number[]; attention_mask: number[] };
-  session: { run: (feeds: Record<string, unknown>) => Promise<Record<string, { data: Float32Array }>> };
-  Tensor: new (type: string, data: BigInt64Array, dims: number[]) => unknown;
+  session: {
+    run: (feeds: Record<string, unknown>) => Promise<Record<string, { data: Float32Array; dispose?: () => void }>>;
+    release?: () => Promise<void>;
+  };
+  Tensor: new (type: string, data: BigInt64Array, dims: number[]) => { dispose?: () => void };
 };
 
 let runtimePromise: Promise<LoadedRuntime> | null = null;
 let loadedDir: string | null = null;
+// Serialize ONNX session.run() calls so concurrent Jev HTTP workers never run
+// 4 simultaneous multi-threaded inferences (4x activation RAM + thread thrash).
+let inferChain: Promise<unknown> = Promise.resolve();
+
+function serializeInference<T>(fn: () => Promise<T>): Promise<T> {
+  const next = inferChain.then(fn, fn);
+  inferChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 async function loadRuntime(cfg: Config = config): Promise<LoadedRuntime> {
   const modelDir = resolve(cfg.localModelDir);
@@ -265,10 +280,26 @@ async function loadRuntime(cfg: Config = config): Promise<LoadedRuntime> {
   }
 }
 
-/** Reset cached ONNX session (tests). */
-export function resetLocalClassifier(): void {
+/** Release the cached ONNX session and tokenizer so idle daemon sleeps don't pin native RAM. */
+export async function unloadLocalClassifier(): Promise<void> {
+  const pending = runtimePromise;
   runtimePromise = null;
   loadedDir = null;
+  if (!pending) return;
+  try {
+    await inferChain;
+    const rt = await pending;
+    if (typeof rt.session.release === "function") {
+      await rt.session.release();
+    }
+  } catch {
+    // best-effort teardown
+  }
+}
+
+/** Reset cached ONNX session (tests). */
+export function resetLocalClassifier(): void {
+  void unloadLocalClassifier();
 }
 
 export async function classifyLocally(listing: ClassifyListing, cfg: Config = config): Promise<LocalClassifyOutput | null> {
@@ -292,16 +323,40 @@ export async function classifyLocally(listing: ClassifyListing, cfg: Config = co
   const inputIds = BigInt64Array.from(enc.input_ids, (v) => BigInt(v));
   const attnMask = BigInt64Array.from(enc.attention_mask, (v) => BigInt(v));
 
-  const out = await rt.session.run({
-    input_ids: new rt.Tensor("int64", inputIds, [1, seqLen]),
-    attention_mask: new rt.Tensor("int64", attnMask, [1, seqLen]),
+  const { condProbs, pkIdx, productConf, notSaleProb, bundleProb, warrantyProb } = await serializeInference(async () => {
+    const inputIdsTensor = new rt.Tensor("int64", inputIds, [1, seqLen]);
+    const attnMaskTensor = new rt.Tensor("int64", attnMask, [1, seqLen]);
+    let out: Record<string, { data: Float32Array; dispose?: () => void }> | null = null;
+    try {
+      out = await rt.session.run({
+        input_ids: inputIdsTensor,
+        attention_mask: attnMaskTensor,
+      });
+      const condLogits = out.condition_logits!.data;
+      const auxLogits = out.aux_logits!.data;
+      const pkLogits = out.product_logits!.data;
+
+      const cProbs = softmax(condLogits, rt.temps.condition);
+      const validIdx = rt.validBySubcat[listing.subcat] ?? rt.fallbackValid;
+      const { bestIndex, confidence } = maskedSoftmaxTop1(pkLogits, validIdx, rt.temps.product_key);
+
+      return {
+        condProbs: cProbs,
+        pkIdx: bestIndex,
+        productConf: confidence,
+        notSaleProb: sigmoid(auxLogits[0]!, rt.temps.aux),
+        bundleProb: sigmoid(auxLogits[1]!, rt.temps.aux),
+        warrantyProb: sigmoid(auxLogits[2]!, rt.temps.aux),
+      };
+    } finally {
+      inputIdsTensor.dispose?.();
+      attnMaskTensor.dispose?.();
+      if (out) {
+        for (const tensor of Object.values(out)) tensor?.dispose?.();
+      }
+    }
   });
 
-  const condLogits = out.condition_logits!.data;
-  const auxLogits = out.aux_logits!.data;
-  const pkLogits = out.product_logits!.data;
-
-  const condProbs = softmax(condLogits, rt.temps.condition);
   let condIdx = 0;
   for (let i = 1; i < condProbs.length; i++) {
     if (condProbs[i]! > condProbs[condIdx]!) condIdx = i;
@@ -310,14 +365,8 @@ export async function classifyLocally(listing: ClassifyListing, cfg: Config = co
   const conditionConf = condProbs[condIdx]!;
   const defectProb = (condProbs[3] ?? 0) + (condProbs[4] ?? 0);
 
-  const validIdx = rt.validBySubcat[listing.subcat] ?? rt.fallbackValid;
-  const { bestIndex: pkIdx, confidence: productConf } = maskedSoftmaxTop1(pkLogits, validIdx, rt.temps.product_key);
   const rawKey = rt.labelMaps.product_keys[pkIdx]!;
   const productKey = rawKey === rt.labelMaps.null_key ? null : rawKey;
-
-  const notSaleProb = sigmoid(auxLogits[0]!, rt.temps.aux);
-  const bundleProb = sigmoid(auxLogits[1]!, rt.temps.aux);
-  const warrantyProb = sigmoid(auxLogits[2]!, rt.temps.aux);
 
   const predIsDefect = condIdx === 3 || condIdx === 4;
   let fallbackReason: string | undefined;

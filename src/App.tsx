@@ -20,7 +20,7 @@ import {
   Wallet,
   WifiOff,
 } from "lucide-react";
-import { api, ApiError, forgetInFlightGets, TOP_DEALS, topDealsQuery, UNAUTHORIZED_EVENT, type AuthSession } from "./api";
+import { api, ApiError, forgetFeePresetsCache, forgetInFlightGets, forgetMarketWatchOptionsCache, TOP_DEALS, topDealsQuery, UNAUTHORIZED_EVENT, type AuthSession } from "./api";
 import { emptyDashboard } from "./data";
 import { reconnectPending, subscribe, subscribeStatus, type StreamStatus } from "./events";
 import { isListingActionEvent, patchListingRows } from "./listingActions";
@@ -389,7 +389,13 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   // refetches what the visible view shows and leaves the rest stale until a
   // view that needs it is shown; hidden tabs wait until they are visible.
   const viewRef = useRef(view);
-  const dirty = useRef(new Set<LiveResource>(allLiveResources));
+  const dirty = useRef(new Set<LiveResource>(
+    allLiveResources.filter((resource) => !(
+      (initialView === "listings" && resource === "listings") ||
+      (initialView === "analytics" && resource === "analytics") ||
+      (initialView === "market-research" && resource === "market")
+    )),
+  ));
   const dashboardLoaded = useRef(false);
   const dashboardFetches = useRef(0);
   const connectorsSequence = useRef(0);
@@ -400,10 +406,11 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const flushRef = useRef<() => Promise<void>>(async () => {});
   const scheduleFlush = useCallback(() => {
     if (flushTimer.current !== null) return;
+    // Coalesce bursts of SSE events from multi-watch scans into a single refresh cycle.
     flushTimer.current = window.setTimeout(() => {
       flushTimer.current = null;
       void flushRef.current();
-    }, 100);
+    }, 450);
   }, []);
   const refreshData = useCallback(
     async (showLoader = false) => {
@@ -503,10 +510,14 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
     void flush();
   }, [flush, view]);
   // Once the first view has rendered its data, fetch the other chunks in the
-  // background. Pages that load their own data get a head start instead.
+  // background. Wait for Overview's Top deals too so chunk downloads don't
+  // compete with initial data and thumbnails.
   useEffect(() => {
-    if (initialViewNeedsDashboard ? !isLoading : true) preloadRestWhenIdle(initialViewNeedsDashboard ? 0 : 2500);
-  }, [isLoading]);
+    const ready = initialView === "overview"
+      ? !isLoading && topDeals !== null
+      : initialViewNeedsDashboard ? !isLoading : true;
+    if (ready) preloadRestWhenIdle(2500);
+  }, [isLoading, topDeals]);
   useEffect(() => {
     const onVisibility = () => {
       // A stream released while hidden reopens now; its "ready" reconciles
@@ -517,10 +528,22 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [flush]);
   useEffect(() => {
-    const markDirty = (resources: readonly LiveResource[]) => {
+    const resourcePrefixes: Record<LiveResource, readonly string[]> = {
+      dashboard: ["/api/dashboard"],
+      deals: ["/api/listings"],
+      connectors: ["/api/connectors"],
+      watchList: ["/api/watches"],
+      listings: ["/api/listings"],
+      analytics: ["/api/analytics", "/api/watches/"],
+      market: ["/api/market-watches"],
+    };
+    const markDirty = (resources: readonly LiveResource[], event?: string) => {
       for (const resource of resources) dirty.current.add(resource);
-      // Refetches must not share a GET that started before this event.
-      forgetInFlightGets();
+      if (event === "fee-presets") forgetFeePresetsCache();
+      if (event === "market-watch") forgetMarketWatchOptionsCache();
+      // Scope invalidation to affected endpoints instead of wiping unrelated in-flight GETs.
+      const prefixes = resources.flatMap((resource) => resourcePrefixes[resource]);
+      forgetInFlightGets(prefixes.length ? prefixes : undefined);
       scheduleFlush();
     };
     // Triage clicks (in any tab) patch the loaded rows at once and reconcile
@@ -550,7 +573,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
       }),
       ...Object.entries(eventResources)
         .filter(([event]) => event !== "listing-action")
-        .map(([event, resources]) => subscribe(event, () => markDirty(resources))),
+        .map(([event, resources]) => subscribe(event, () => markDirty(resources, event))),
       subscribe("listing-action", onListingAction),
     ];
     return () => {
@@ -1167,6 +1190,23 @@ function Overview({
   }, [current]);
   const aiFilteredCount = data.stats.aiFiltered;
   const troubled = data.connectors.filter((connector) => connector.status === "Degraded" || connector.status === "Warning");
+  const emptyState = useMemo(
+    () =>
+      current?.failed ? (
+        <div className="empty-state">
+          <WifiOff size={25} />
+          <strong>Couldn’t load top deals</strong>
+          <button className="link-button" onClick={() => onMarketplace(marketplace)}>Try again</button>
+        </div>
+      ) : (
+        <div className="empty-state">
+          <Search size={25} />
+          <strong>No strong deals right now</strong>
+          <span>Strong-or-better listings, weighing both % and zł below typical, show up here.</span>
+        </div>
+      ),
+    [current?.failed, marketplace, onMarketplace],
+  );
   return (
     <>
       <PageHeader title="Deals">
@@ -1229,19 +1269,7 @@ function Overview({
           isLoading={!current}
           onSelect={onSelectListing}
           onToggleHidden={onToggleHidden}
-          empty={current?.failed ? (
-            <div className="empty-state">
-              <WifiOff size={25} />
-              <strong>Couldn’t load top deals</strong>
-              <button className="link-button" onClick={() => onMarketplace(marketplace)}>Try again</button>
-            </div>
-          ) : (
-            <div className="empty-state">
-              <Search size={25} />
-              <strong>No strong deals right now</strong>
-              <span>Strong-or-better listings, weighing both % and zł below typical, show up here.</span>
-            </div>
-          )}
+          empty={emptyState}
         />
         <div className="section-footer">
           <button className="link-button" onClick={() => onNavigate("listings", { minStrength: 3, sort: "Strongest" })}>

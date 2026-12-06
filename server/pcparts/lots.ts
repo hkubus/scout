@@ -256,9 +256,19 @@ function evidenceAt(text: string, index: number, length: number): string {
   return text.slice(Math.max(0, index - 14), Math.min(text.length, index + length + 14)).trim();
 }
 
+const LOT_UNIT_WORD_RE = new RegExp(String.raw`(?<![\d.,])(\d{1,4})\s*(?:x\s*)?(?:${UNIT_WORD})`, "g");
+const LOT_KIT_WORD_RE = new RegExp(String.raw`(?:${KIT_WORD})\s*(?:po\s*|na\s*|of\s*)?(\d{1,4})(?![\d])`, "g");
+const LOT_FOLLOWED_BY_UNIT_RE = new RegExp(String.raw`^\s*(?:${UNIT_WORD})`);
+const LOT_PACK_RE = new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s*-?\s*(?:pack|pak)(?![a-z])`, "g");
+const LOT_UNIT_BACKWARDS_RE = new RegExp(String.raw`(?<![a-z])(?:szt\.?|sztuk\w*|pcs)\s*[:.]?\s*(\d{1,4})(?![\d])`, "g");
+const LOT_MULTIPLIER_RE = new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s*x\s*(?:of\s+)?(?:(?:${ADJECTIVE})\s+)?(?:${PART_NOUN_ALT})${NOT_LETTER}`, "g");
+const LOT_PLURAL_RE = new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s+(?:${PART_NOUN_ALT})${NOT_LETTER}`, "g");
+const LOT_PL_WORD_RE = new RegExp(String.raw`(?<![a-z\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c])(${PL_NUMBER_ALT})\s+(?:razy\s+)?(?:[a-z0-9\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c][\w\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c-]*\s+){0,2}(?:${UNIT_WORD}|${PART_NOUN_ALT})${NOT_LETTER}`, "g");
+const LOT_EN_WORD_RE = new RegExp(String.raw`(?<![a-z])(?:${EN_NUMBER_ALT})\s+(?:${UNIT_WORD}|${PART_NOUN_ALT})${NOT_LETTER}`, "g");
+
 /** All count-looking hits in one piece of raw text. */
-export function findLotHits(raw: string): LotHit[] {
-  const text = normalizeLotText(raw);
+export function findLotHits(raw: string, preNormalized?: string): LotHit[] {
+  const text = preNormalized ?? normalizeLotText(raw);
   const hits: LotHit[] = [];
   const numbers = (m: RegExpExecArray) => m.index + Math.max(0, m[0].search(/\d/));
   const push = (m: RegExpExecArray, kind: LotSignalKind, count: number, numAt = m.index, afterUnitWord = false) => {
@@ -280,25 +290,25 @@ export function findLotHits(raw: string): LotHit[] {
   };
 
   // 1. "N szt" / "N sztuk" / "N sztuki" / "5 pcs"
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\d.,])(\d{1,4})\s*(?:x\s*)?(?:${UNIT_WORD})`, "g"))) {
+  for (const m of text.matchAll(LOT_UNIT_WORD_RE)) {
     push(m, "unit_word", Number(m[1]));
   }
 
   // 2. "komplet 4", "zestaw 100 sztuk", "pakiet 6", "3-pack", "pack of 4"
-  for (const m of text.matchAll(new RegExp(String.raw`(?:${KIT_WORD})\s*(?:po\s*|na\s*|of\s*)?(\d{1,4})(?![\d])`, "g"))) {
+  for (const m of text.matchAll(LOT_KIT_WORD_RE)) {
     const numAt = numbers(m);
     // "Zestaw 775 płyta główna" is a socket, not 775 motherboards: without a count word right
     // after it, a kit number is only believable up to MAX_BARE_COUNT.
-    const followedByCountWord = new RegExp(String.raw`^\s*(?:${UNIT_WORD})`).test(text.slice(numAt + String(Number(m[1])).length));
+    const followedByCountWord = LOT_FOLLOWED_BY_UNIT_RE.test(text.slice(numAt + String(Number(m[1])).length));
     if (Number(m[1]) > MAX_BARE_COUNT && !followedByCountWord) continue;
     push(m, "kit_word", Number(m[1]), numAt);
   }
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s*-?\s*(?:pack|pak)(?![a-z])`, "g"))) {
+  for (const m of text.matchAll(LOT_PACK_RE)) {
     push(m, "kit_word", Number(m[1]));
   }
   // The same statement backwards: "szt 7", "Szt 6", "sztuk 2", "szt.8". Sellers write it both ways,
   // and the number is still just as explicit.
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![a-z])(?:szt\.?|sztuk\w*|pcs)\s*[:.]?\s*(\d{1,4})(?![\d])`, "g"))) {
+  for (const m of text.matchAll(LOT_UNIT_BACKWARDS_RE)) {
     const numAt = numbers(m);
     // "14 szt 8,8 kg": the number after a unit word is a weight, not a count.
     if (/^[.,]\d/.test(text.slice(numAt + String(Number(m[1])).length))) continue;
@@ -307,24 +317,24 @@ export function findLotHits(raw: string): LotHit[] {
 
   // 3. "2x zasilacz", "4 x dysk", "3x wentylatory", "2x nowy zasilacz": a multiplier in front of
   //    a part noun, at most one adjective in between.
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s*x\s*(?:of\s+)?(?:(?:${ADJECTIVE})\s+)?(?:${PART_NOUN_ALT})${NOT_LETTER}`, "g"))) {
+  for (const m of text.matchAll(LOT_MULTIPLIER_RE)) {
     if (SPEC_AFTER_X.test(text.slice(m.index + m[0].length))) continue;
     if (PCIE_BEFORE.test(text.slice(Math.max(0, m.index - 16), m.index))) continue;
     push(m, "counter", Number(m[1]));
   }
 
   // 4. "3 wentylatory", "2 dyski", "7 procesorów": a number in front of a part noun.
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\d.,])(\d{1,3})\s+(?:${PART_NOUN_ALT})${NOT_LETTER}`, "g"))) {
+  for (const m of text.matchAll(LOT_PLURAL_RE)) {
     if (PCIE_BEFORE.test(text.slice(Math.max(0, m.index - 16), m.index))) continue;
     push(m, "plural", Number(m[1]));
   }
 
   // 5. Polish and English number words: "dwie sztuki", "trzy procesory", "two fans", "dwa razy
   //    dysk", "dwa 140-milimetrowe wentylatory" (an adjective or two may sit in between).
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![a-z\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c])(${PL_NUMBER_ALT})\s+(?:razy\s+)?(?:[a-z0-9\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c][\w\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c-]*\s+){0,2}(?:${UNIT_WORD}|${PART_NOUN_ALT})${NOT_LETTER}`, "g"))) {
+  for (const m of text.matchAll(LOT_PL_WORD_RE)) {
     push(m, "word", PL_NUMBERS[m[1]!] ?? 0);
   }
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![a-z])(?:${EN_NUMBER_ALT})\s+(?:${UNIT_WORD}|${PART_NOUN_ALT})${NOT_LETTER}`, "g"))) {
+  for (const m of text.matchAll(LOT_EN_WORD_RE)) {
     const word = /^[a-z]+/.exec(m[0])![0];
     push(m, "word", EN_NUMBERS[word] ?? 0);
   }
@@ -374,8 +384,8 @@ export function extractLotCount(text: { title?: string | null; description?: str
   const normTitle = normalizeLotText(title);
   const normDescription = normalizeLotText(description);
 
-  const titleHits = markSuppressed(findLotHits(title).filter((h) => !isFanSpec(h, opts.subcat)), normTitle);
-  const descriptionHits = markSuppressed(findLotHits(description).filter((h) => !isFanSpec(h, opts.subcat)), normDescription);
+  const titleHits = markSuppressed(findLotHits(title, normTitle).filter((h) => !isFanSpec(h, opts.subcat)), normTitle);
+  const descriptionHits = markSuppressed(findLotHits(description, normDescription).filter((h) => !isFanSpec(h, opts.subcat)), normDescription);
   const hits = [...titleHits, ...descriptionHits];
 
   // 1. The title prices a single piece: whatever number it also carries does not describe the lot.

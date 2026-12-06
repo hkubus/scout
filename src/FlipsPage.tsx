@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Check, Download, ExternalLink, ImagePlus, Link2, LoaderCircle, Megaphone, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sparkles, Trash2, Wallet, X } from "lucide-react";
 import { api, forgetInFlightGets } from "./api";
 import { subscribe, subscribeStatus } from "./events";
@@ -37,8 +37,9 @@ import {
 import { projectFlipFromMarket, suggestedResaleFromMarket } from "./pcpartsPricing";
 import { dayMonth, dayMonthYear, formatDate } from "./format";
 import { share, signed } from "./charts/format";
-import { computeFlipStats, formatSignedPln } from "./flipStats";
-import { FlipStatsPanel } from "./FlipStatsPanel";
+import { formatSignedPln } from "./flipStats";
+
+const LazyFlipStatsPanel = lazy(() => import("./FlipStatsPanel").then((m) => ({ default: m.FlipStatsPanel })));
 import type { ExternalPriceFigure, Flip, FlipImport, FlipOpportunity, FlipPhoto, ResaleListingDraft, Watch } from "./types";
 import { PageHeader } from "./ui";
 
@@ -345,6 +346,8 @@ function FlipDialog({
   const importScreenshot = (file: File | null | undefined) => {
     if (file && !importing) void runImport("screenshot", async () => api.importFlipFromScreenshot(await prepareForUpload(file)));
   };
+  const importScreenshotRef = useRef(importScreenshot);
+  importScreenshotRef.current = importScreenshot;
   // A pasted image anywhere in the new-flip dialog is read as a screenshot.
   useEffect(() => {
     if (flip) return;
@@ -352,11 +355,11 @@ function FlipDialog({
       const image = [...(event.clipboardData?.files ?? [])].find((file) => file.type.startsWith("image/"));
       if (!image) return;
       event.preventDefault();
-      importScreenshot(image);
+      importScreenshotRef.current(image);
     };
     document.addEventListener("paste", onPaste);
     return () => document.removeEventListener("paste", onPaste);
-  });
+  }, [flip]);
   const importSource = imported ? ({
     scout: `Filled from the ${imported.buyChannel} listing Scout tracks.`,
     page: `Filled from the ${imported.buyChannel} offer page.`,
@@ -819,13 +822,15 @@ function ReadyDialog({ flip, onClose, onSaved, onEditListing }: { flip: Flip; on
 
 function FeePresetsPanel({ presets, onSaved, onToast }: { presets: FeePresets; onSaved: (presets: FeePresets) => void; onToast: (message: string, type?: ToastType) => void }) {
   type Draft = { percent: string; fixed: string; buyPercent: string; buyFixed: string; buyMax: string };
-  const [draft, setDraft] = useState(() => Object.fromEntries(FLIP_CHANNELS.map((channel) => [channel, {
-    percent: String(presets[channel].percent),
-    fixed: String(presets[channel].fixed),
-    buyPercent: String(presets[channel].buyPercent ?? 0),
-    buyFixed: String(presets[channel].buyFixed ?? 0),
-    buyMax: presets[channel].buyMax == null ? "" : String(presets[channel].buyMax),
-  }])) as Record<FlipChannel, Draft>);
+  const toDraft = (source: FeePresets) => Object.fromEntries(FLIP_CHANNELS.map((channel) => [channel, {
+    percent: String(source[channel].percent),
+    fixed: String(source[channel].fixed),
+    buyPercent: String(source[channel].buyPercent ?? 0),
+    buyFixed: String(source[channel].buyFixed ?? 0),
+    buyMax: source[channel].buyMax == null ? "" : String(source[channel].buyMax),
+  }])) as Record<FlipChannel, Draft>;
+  const [draft, setDraft] = useState(() => toDraft(presets));
+  useEffect(() => { setDraft(toDraft(presets)); }, [presets]);
   const [busy, setBusy] = useState(false);
   const parsed = FLIP_CHANNELS.map((channel) => [channel, { percent: toAmount(draft[channel].percent), fixed: toAmount(draft[channel].fixed), buyPercent: toAmount(draft[channel].buyPercent), buyFixed: toAmount(draft[channel].buyFixed), buyMax: draft[channel].buyMax.trim() === "" ? null : toAmount(draft[channel].buyMax) }] as const);
   const valid = parsed.every(([, preset]) => [preset.percent, preset.buyPercent].every((value) => Number.isFinite(value) && value <= 50) && [preset.fixed, preset.buyFixed, preset.buyMax ?? 0].every((value) => Number.isFinite(value) && value <= 1000));
@@ -903,38 +908,66 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
     return () => controller.abort();
   }, [flips, watchNames, fetchedWatches]);
 
-  const load = async () => {
+  const loadController = useRef<AbortController | null>(null);
+  const load = useCallback(async (includeOpportunities = true) => {
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     try {
       const [result, oppResult] = await Promise.all([
-        api.flips(),
-        api.flipOpportunities(10).catch(() => ({ opportunities: [] as FlipOpportunity[] })),
+        api.flips(controller.signal),
+        includeOpportunities
+          ? api.flipOpportunities(10, controller.signal).catch(() => ({ opportunities: [] as FlipOpportunity[] }))
+          : Promise.resolve(null),
       ]);
+      if (controller.signal.aborted) return;
       setFlips(result.flips);
       setFeePresets(result.feePresets);
-      setOpportunities(oppResult.opportunities);
+      if (oppResult) setOpportunities(oppResult.opportunities);
     } catch (loadError) {
+      if (controller.signal.aborted) return;
       onToast(errorMessage(loadError), "error");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
-  useEffect(() => { void load(); }, []);
-  // A change from another tab or an MCP client emits 'flips'; a stream that
-  // reconnects may have missed one, so it refetches too.
+  }, [onToast]);
   useEffect(() => {
-    const reload = () => {
-      forgetInFlightGets();
-      void load();
+    void load(true);
+    return () => loadController.current?.abort();
+  }, [load]);
+  // A change from another tab or an MCP client emits 'flips'; debounce bursts and
+  // wait while the tab is hidden rather than refetching in the background.
+  useEffect(() => {
+    let dirty = false;
+    let timer: number | null = null;
+    const scheduleReload = () => {
+      forgetInFlightGets(["/api/flips"]);
+      if (document.hidden) {
+        dirty = true;
+        return;
+      }
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        dirty = false;
+        void load(true);
+      }, 300);
     };
-    const unsubscribeFlips = subscribe("flips", reload);
+    const onVisibility = () => {
+      if (!document.hidden && dirty) scheduleReload();
+    };
+    const unsubscribeFlips = subscribe("flips", scheduleReload);
     const unsubscribeStatus = subscribeStatus((_status, reconnected) => {
-      if (reconnected) reload();
+      if (reconnected) scheduleReload();
     });
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      if (timer !== null) window.clearTimeout(timer);
       unsubscribeFlips();
       unsubscribeStatus();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [load]);
 
   const summary = useMemo(() => {
     const sold = flips.filter((flip) => flip.soldOn && flip.salePrice !== null);
@@ -991,9 +1024,30 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
 
   // Unsold stock is what needs attention, so it opens first while there is any.
   const view = ledgerView ?? (summary.openCount ? "unsold" : "sold");
-  const shown = flips.filter((flip) => (view === "unsold") === !flip.soldOn);
+  const shown = useMemo(() => flips.filter((flip) => (view === "unsold") === !flip.soldOn), [flips, view]);
   const dac7Warning = summary.byPlatform.some((platform) => platform.count >= DAC7_THRESHOLD.sales * 0.8);
-  const allTimeKpis = useMemo(() => computeFlipStats(flips, { watchNames }).kpis, [flips, watchNames]);
+  // Lightweight KPI pass for the top summary strip (avoids running full chart histograms on the ledger tab).
+  const allTimeKpis = useMemo(() => {
+    let soldCount = 0;
+    let totalRealizedProfit = 0;
+    let totalSoldCost = 0;
+    let wins = 0;
+    for (const flip of flips) {
+      if (!flip.soldOn || flip.salePrice === null) continue;
+      const net = flipNet(flip);
+      if (net === null) continue;
+      soldCount += 1;
+      totalRealizedProfit += net;
+      totalSoldCost += flipCost(flip);
+      if (net > 0) wins += 1;
+    }
+    return {
+      soldCount,
+      totalRealizedProfit,
+      overallRoi: totalSoldCost > 0 ? totalRealizedProfit / totalSoldCost : null,
+      winRate: soldCount > 0 ? wins / soldCount : null,
+    };
+  }, [flips]);
 
   const openOpportunityAsFlip = (opp: FlipOpportunity) => {
     const presets = feePresets ?? DEFAULT_FEE_PRESETS;
@@ -1069,7 +1123,9 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
         loading ? (
           <div className="table-loading"><LoaderCircle size={18} className="spin" />Loading flips…</div>
         ) : (
-          <FlipStatsPanel flips={flips} watchNames={watchNames} today={today} />
+          <Suspense fallback={<div className="table-loading"><LoaderCircle size={18} className="spin" />Loading stats…</div>}>
+            <LazyFlipStatsPanel flips={flips} watchNames={watchNames} today={today} />
+          </Suspense>
         )
       ) : (
         <>
@@ -1340,7 +1396,7 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
             ) : <div className="panel-empty">No sales in {recordQuarter.replace("-", " ")}.</div>}
           </details>
 
-          {feePresets ? <FeePresetsPanel key={JSON.stringify(feePresets)} presets={feePresets} onSaved={setFeePresets} onToast={onToast} /> : null}
+          {feePresets ? <FeePresetsPanel presets={feePresets} onSaved={setFeePresets} onToast={onToast} /> : null}
         </>
       )}
 
@@ -1350,10 +1406,10 @@ export default function FlipsPage({ onToast, watches = [] }: { onToast: (message
           preset={editing === "new" ? newFlipPreset : null}
           feePresets={feePresets ?? DEFAULT_FEE_PRESETS}
           onClose={() => { setEditing(null); setNewFlipPreset(null); }}
-          onSaved={(flip) => { replaceFlip(flip); setEditing(null); setNewFlipPreset(null); onToast(`${flip.title} saved.`); void load(); }}
+          onSaved={(flip) => { replaceFlip(flip); setEditing(null); setNewFlipPreset(null); onToast(`${flip.title} saved.`); }}
         />
       ) : null}
-      {listing && feePresets ? <ListingDialog flip={listing} feePresets={feePresets} onClose={() => { setListing(null); void load(); }} onSaved={(flip) => { replaceFlip(flip); setListing(null); onToast(`Listing for ${flip.title} saved.`); }} /> : null}
+      {listing && feePresets ? <ListingDialog flip={listing} feePresets={feePresets} onClose={() => { setListing(null); }} onSaved={(flip) => { replaceFlip(flip); setListing(null); onToast(`Listing for ${flip.title} saved.`); }} /> : null}
       {readying ? <ReadyDialog flip={readying} onClose={() => setReadying(null)} onSaved={(flip, message) => { replaceFlip(flip); setReadying(null); onToast(message); }} onEditListing={() => { setListing(readying); setReadying(null); }} /> : null}
       {selling && feePresets ? <SellDialog flip={selling} feePresets={feePresets} onClose={() => setSelling(null)} onSaved={(flip) => { replaceFlip(flip); setSelling(null); onToast(`Sale of ${flip.title} recorded.`); }} /> : null}
     </>

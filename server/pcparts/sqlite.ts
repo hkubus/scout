@@ -47,8 +47,11 @@ export class SqliteStatement<ReturnType = unknown, Params extends readonly unkno
 
   all(...params: Params): ReturnType[] {
     assertBindParams(params);
-    const rows = this.raw.all(...(params as unknown as SQLInputValue[]));
-    return rows.map((r) => toPlainObject(r)) as ReturnType[];
+    const rows = this.raw.all(...(params as unknown as SQLInputValue[])) as unknown[];
+    for (let i = 0; i < rows.length; i++) {
+      rows[i] = toPlainObject(rows[i]);
+    }
+    return rows as ReturnType[];
   }
 
   run(...params: Params): SqliteRunResult {
@@ -71,7 +74,8 @@ export class SqliteStatement<ReturnType = unknown, Params extends readonly unkno
         rawAny.setReturnArrays(false);
       }
     }
-    return this.all(...params).map((r) => Object.values(r as Record<string, unknown>));
+    const rawRows = this.raw.all(...(params as unknown as SQLInputValue[]));
+    return rawRows.map((r) => Object.values(r as Record<string, unknown>));
   }
 
   *iterate(...params: Params): IterableIterator<ReturnType> {
@@ -115,7 +119,12 @@ export class SqliteDatabase {
     sql: string,
   ): SqliteStatement<ReturnType, Params> {
     const existing = this.queryCache.get(sql);
-    if (existing) return existing as SqliteStatement<ReturnType, Params>;
+    if (existing) {
+      // LRU promotion: keep hot statements from being evicted by one-off queries.
+      this.queryCache.delete(sql);
+      this.queryCache.set(sql, existing);
+      return existing as SqliteStatement<ReturnType, Params>;
+    }
     const stmt = new SqliteStatement<ReturnType, Params>(this.raw.prepare(sql));
     if (this.queryCache.size >= MAX_CACHED_STATEMENTS) {
       const oldest = this.queryCache.keys().next().value;
@@ -128,6 +137,9 @@ export class SqliteDatabase {
   prepare<ReturnType = unknown, Params extends readonly unknown[] = readonly unknown[]>(
     sql: string,
   ): SqliteStatement<ReturnType, Params> {
+    // Drizzle's SQLiteBunSession calls prepare() on every query; reuse cached
+    // statements for reasonably-sized SQL while leaving huge dynamic IN-lists uncached.
+    if (sql.length <= 2048) return this.query<ReturnType, Params>(sql);
     return new SqliteStatement<ReturnType, Params>(this.raw.prepare(sql));
   }
 

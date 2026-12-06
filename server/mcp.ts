@@ -127,9 +127,10 @@ export function registerScoutMcpTools(server: McpServer, service: ScoutService) 
     annotations: { readOnlyHint: true },
   }, async () => {
     try {
-      // The web dashboard carries a 500-row feed; an agent only needs the head.
-      const dashboard = service.dashboard();
-      return text({ ...dashboard, listings: dashboard.listings.slice(0, MCP_DASHBOARD_LISTINGS), listingsTruncated: dashboard.listings.length > MCP_DASHBOARD_LISTINGS });
+      // Fetch only the head listings the agent needs rather than building a 500-row feed.
+      const dashboard = service.dashboard({ listings: 'none' });
+      const head = service.listingsPage({ page: 1, pageSize: MCP_DASHBOARD_LISTINGS + 1, includeAiFiltered: true }, dashboard.watches).listings;
+      return text({ ...dashboard, listings: head.slice(0, MCP_DASHBOARD_LISTINGS), listingsTruncated: head.length > MCP_DASHBOARD_LISTINGS });
     } catch (error) { return toolError(error); }
   });
 
@@ -515,13 +516,13 @@ export function registerScoutMcpTools(server: McpServer, service: ScoutService) 
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   }, async ({ id, ...patch }) => {
     try {
-      const current = service.marketResearch().watches.find((watch) => watch.id === id);
+      const current = service.marketResearch({ page: 1, pageSize: 1, watchId: id }).watches.find((watch) => watch.id === id);
       if (!current) throw new ServiceError('Market watch not found', 404);
       const min = patch.minPrice === undefined ? current.minPrice : patch.minPrice;
       const max = patch.maxPrice === undefined ? current.maxPrice : patch.maxPrice;
       if (min != null && max != null && min > max) throw new ServiceError('Minimum price cannot exceed maximum price');
       service.updateMarketWatch(id, patch);
-      return text({ watch: service.marketResearch().watches.find((watch) => watch.id === id) });
+      return text({ watch: service.marketResearch({ page: 1, pageSize: 1, watchId: id }).watches.find((watch) => watch.id === id) });
     } catch (error) { return toolError(error); }
   });
 

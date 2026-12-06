@@ -3,7 +3,7 @@
 // resume after a home-server restart.
 // @ts-ignore node:sqlite is present in the supported Node 22+ runtime.
 import { DatabaseSync } from 'node:sqlite';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -32,8 +32,14 @@ export function openDatabase(databasePath = process.env.SCOUT_DB_PATH ?? './data
   const absolutePath = resolve(databasePath);
   mkdirSync(dirname(absolutePath), { recursive: true });
   try { chmodSync(dirname(absolutePath), 0o700); } catch { /* permissions are best-effort on non-POSIX filesystems */ }
+  const existedBeforeOpen = existsSync(absolutePath) && statSync(absolutePath).size > 0;
   const db = new DatabaseSync(absolutePath);
   try { db.exec('PRAGMA busy_timeout = 5000;'); } catch { /* best-effort for concurrent writers */ }
+  // Enable incremental auto_vacuum on fresh databases before any table is created
+  // so deleted history pages can be returned to the OS without a full VACUUM.
+  if (!existedBeforeOpen) {
+    try { db.exec('PRAGMA auto_vacuum = INCREMENTAL;'); } catch { /* best-effort */ }
+  }
   try { chmodSync(absolutePath, 0o600); } catch { /* permissions are best-effort on non-POSIX filesystems */ }
   const candidateMigrationDirs = [resolve(process.cwd(), 'migrations'), resolve(new URL('.', import.meta.url).pathname, '../migrations')];
   const migrationDirectory = candidateMigrationDirs.find((dir) => existsSync(dir)) ?? resolve(process.cwd(), 'migrations');
@@ -77,6 +83,7 @@ export function openDatabase(databasePath = process.env.SCOUT_DB_PATH ?? './data
     const migrationColumns = new Set((db.prepare('PRAGMA table_info(migrations)').all() as Array<{ name: string }>).map((column) => column.name));
     if (!migrationColumns.has('checksum')) db.exec('ALTER TABLE migrations ADD COLUMN checksum TEXT');
   }
+  let backedUpForUpgrade = false;
   for (const file of migrationFiles) {
     const id = file.replace(/\.sql$/i, '');
     const migrationPath = resolve(migrationDirectory, file);
@@ -93,12 +100,13 @@ export function openDatabase(databasePath = process.env.SCOUT_DB_PATH ?? './data
       }
     }
 
-    prunePreMigrationBackups(absolutePath);
-    if (existsSync(absolutePath) && process.env.SCOUT_SKIP_MIGRATION_BACKUP !== 'true') {
+    if (existedBeforeOpen && !backedUpForUpgrade && process.env.SCOUT_SKIP_MIGRATION_BACKUP !== 'true') {
+      prunePreMigrationBackups(absolutePath);
       const backupPath = `${absolutePath}.pre-${id}-${Date.now()}-${randomBytes(3).toString('hex')}.sqlite`;
       const escapedBackupPath = backupPath.replace(/'/g, "''");
       db.exec(`VACUUM INTO '${escapedBackupPath}'`);
       try { chmodSync(backupPath, 0o600); } catch { /* permissions are best-effort on non-POSIX filesystems */ }
+      backedUpForUpgrade = true;
     }
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -116,11 +124,29 @@ export function openDatabase(databasePath = process.env.SCOUT_DB_PATH ?? './data
   }
   // WAL pairs with synchronous=NORMAL: commits skip the fsync (only an OS or
   // power failure can lose the last commits, which is acceptable for this
-  // data) while crash-safe durability for the process is retained. The write
-  // path performs many small per-row commits, so this removes most fsync
-  // traffic. The extra page cache and mmap window are modest wins for a
-  // dedicated Scout process.
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -16000; PRAGMA mmap_size = 268435456;');
+  // data) while crash-safe durability for the process is retained. temp_store
+  // in MEMORY avoids disk spills for ORDER BY / GROUP BY / CTEs, and cache/mmap
+  // are sized for a 2 GB RAM host sharing memory with the pcparts worker.
+  const rawCacheKb = Number(process.env.SCOUT_DB_CACHE_KB ?? 32_768);
+  const cacheKb = Number.isFinite(rawCacheKb) ? Math.max(2000, Math.min(262_144, Math.round(rawCacheKb))) : 32_768;
+  const rawMmapMb = Number(process.env.SCOUT_DB_MMAP_MB ?? 128);
+  const mmapMb = Number.isFinite(rawMmapMb) ? Math.max(0, Math.min(1024, Math.round(rawMmapMb))) : 128;
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -${cacheKb}; PRAGMA mmap_size = ${mmapMb * 1024 * 1024};`);
+  // One-time compaction for legacy databases with heavy freelist bloat (e.g.
+  // after observation compaction) and auto_vacuum=NONE: switches to INCREMENTAL
+  // and reclaims dead pages once before the server begins listening.
+  if (existedBeforeOpen && process.env.SCOUT_SKIP_STARTUP_VACUUM !== 'true') {
+    try {
+      const autoVacuum = Number((db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number } | undefined)?.auto_vacuum ?? 0);
+      const pageCount = Number((db.prepare('PRAGMA page_count').get() as { page_count?: number } | undefined)?.page_count ?? 0);
+      const freelistCount = Number((db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0);
+      if (autoVacuum === 0 && freelistCount >= 10_000 && freelistCount * 4 >= pageCount) {
+        db.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;');
+      } else if (autoVacuum === 2 && freelistCount >= 2_000) {
+        db.exec('PRAGMA incremental_vacuum(4000);');
+      }
+    } catch { /* best-effort: never block startup if disk is tight */ }
+  }
   try { chmodSync(`${absolutePath}-wal`, 0o600); chmodSync(`${absolutePath}-shm`, 0o600); } catch { /* files may not exist until the first write */ }
   db.exec(`CREATE TABLE IF NOT EXISTS marketplace_sessions (
     marketplace TEXT PRIMARY KEY,
@@ -163,6 +189,24 @@ export function openDatabase(databasePath = process.env.SCOUT_DB_PATH ?? './data
     db.prepare("UPDATE connector_runs SET status = 'interrupted', finished_at = ?, message = COALESCE(message, '') || ' (interrupted: Scout restarted before the run finished)' WHERE status = 'running'").run(new Date().toISOString());
   }
   return db;
+}
+
+/**
+ * Refresh SQLite's query-planner statistics for tables whose shape changed
+ * significantly and return freed pages when incremental auto_vacuum is active.
+ */
+export function optimizeDatabase(db: any, options: { analysisLimit?: number; incrementalVacuumPages?: number } = {}) {
+  try {
+    const limit = Math.max(100, Math.round(options.analysisLimit ?? 400));
+    db.exec(`PRAGMA analysis_limit = ${limit}; PRAGMA optimize;`);
+  } catch { /* best-effort */ }
+  const pages = Math.max(0, Math.round(options.incrementalVacuumPages ?? 0));
+  if (pages > 0) {
+    try {
+      const autoVacuum = Number((db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number } | undefined)?.auto_vacuum ?? 0);
+      if (autoVacuum === 2) db.exec(`PRAGMA incremental_vacuum(${pages});`);
+    } catch { /* best-effort */ }
+  }
 }
 
 // Runs in a worker thread with its own connection. PASSIVE never waits on or

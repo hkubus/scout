@@ -14,25 +14,78 @@ export const UNAUTHORIZED_EVENT = 'scout:unauthorized';
 
 export type AuthSession = { authEnabled: boolean; authenticated: boolean; passwordLogin: boolean; tokenLogin?: boolean };
 
-const inFlightGets = new Map<string, Promise<unknown>>();
+type InFlightEntry = {
+  promise: Promise<unknown>;
+  controller: AbortController;
+  subscribers: number;
+};
+
+const inFlightGets = new Map<string, InFlightEntry>();
+
+// Lightweight client caches for small, rarely-changing pickers/configs.
+let feePresetsCache: { value: FeePresets; expiresAt: number } | null = null;
+let marketWatchOptionsCache: { value: Array<{ id: string; name: string }>; expiresAt: number } | null = null;
+const externalPriceCache = new Map<string, { value: import('./types').ExternalPriceResponse; expiresAt: number }>();
+const EXTERNAL_PRICE_CACHE_MAX = 128;
+
+export function forgetFeePresetsCache() {
+  feePresetsCache = null;
+}
+
+export function forgetMarketWatchOptionsCache() {
+  marketWatchOptionsCache = null;
+}
 
 /**
  * Stop sharing the GETs in flight now: a server event can make their responses
  * stale, so a request made after it must not get one of them. Callers that
- * already hold one keep it.
+ * already hold one keep it. Pass `prefixes` to narrow invalidation to matching
+ * paths instead of wiping unrelated in-flight GETs.
  */
-export function forgetInFlightGets() {
-  inFlightGets.clear();
+export function forgetInFlightGets(prefixes?: readonly string[]) {
+  if (!prefixes?.length) {
+    inFlightGets.clear();
+    return;
+  }
+  for (const key of inFlightGets.keys()) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) inFlightGets.delete(key);
+  }
 }
 
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+function subscribeEntry<T>(dedupeKey: string, entry: InFlightEntry, signal?: AbortSignal | null): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+  }
+  entry.subscribers += 1;
+  let settled = false;
+  const release = (aborted: boolean) => {
+    if (settled) return;
+    settled = true;
+    entry.subscribers = Math.max(0, entry.subscribers - 1);
+    // Once every caller cancels, abort the underlying browser fetch so it stops
+    // consuming a server worker and HTTP/1.1 connection slot.
+    if (aborted && entry.subscribers === 0) {
+      if (inFlightGets.get(dedupeKey) === entry) inFlightGets.delete(dedupeKey);
+      entry.controller.abort();
+    }
+  };
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    const onAbort = () => {
+      release(true);
+      reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        signal?.removeEventListener('abort', onAbort);
+        release(false);
+        resolve(value as T);
+      },
+      (error) => {
+        signal?.removeEventListener('abort', onAbort);
+        release(false);
+        reject(error);
+      },
     );
   });
 }
@@ -80,20 +133,23 @@ async function fetchFile(path: string, timeoutMs: number): Promise<{ blob: Blob;
 async function request<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   const canDedupe = (init?.method ?? 'GET').toUpperCase() === 'GET';
   if (!canDedupe) return fetchJson<T>(path, init, timeoutMs);
+  if (init?.signal?.aborted) {
+    return Promise.reject(init.signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+  }
   const dedupeKey = `${path}::${timeoutMs ?? 20_000}`;
 
   const existing = inFlightGets.get(dedupeKey);
-  if (existing) return init?.signal ? abortable(existing as Promise<T>, init.signal) : existing as Promise<T>;
+  if (existing) return subscribeEntry<T>(dedupeKey, existing, init?.signal);
 
-  // Keep the shared transport independent from any one component's abort signal.
-  // Each caller still gets an abortable view of the same response below.
-  const pending = fetchJson<T>(path, undefined, timeoutMs);
-  inFlightGets.set(dedupeKey, pending);
+  const controller = new AbortController();
+  const pending = fetchJson<T>(path, { signal: controller.signal }, timeoutMs);
+  const entry: InFlightEntry = { promise: pending, controller, subscribers: 0 };
+  inFlightGets.set(dedupeKey, entry);
   const clear = () => {
-    if (inFlightGets.get(dedupeKey) === pending) inFlightGets.delete(dedupeKey);
+    if (inFlightGets.get(dedupeKey) === entry) inFlightGets.delete(dedupeKey);
   };
   pending.then(clear, clear);
-  return init?.signal ? abortable(pending, init.signal) : pending;
+  return subscribeEntry<T>(dedupeKey, entry, init?.signal);
 }
 
 /** How many deals Overview shows; the rest are one click away in Listings. */
@@ -159,6 +215,13 @@ export const api = {
   updateWatch: (id: string, patch: Partial<Pick<Watch, 'name' | 'query' | 'terms' | 'excluded' | 'sources' | 'condition' | 'interval' | 'sourceIntervals' | 'exactUrls' | 'sensitivity' | 'shippingOnly' | 'aiRelevance' | 'typoVariants' | 'variantGroups' | 'variantGroupsAuto' | 'referenceMarketWatchId' | 'minPrice' | 'maxPrice' | 'olxCategory' | 'sellerType' | 'ignorePromoted' | 'targetPrice' | 'minSaving' | 'verificationChecks' | 'enabled'>> & { archived?: boolean }) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('PATCH', patch)),
   suggestVariantGroups: (id: string) => request<VariantSuggestions>(`/api/watches/${encodeURIComponent(id)}/variant-suggestions`, json('POST', {})),
   flips: (signal?: AbortSignal) => request<FlipsData>('/api/flips', { signal }),
+  feePresets: async (signal?: AbortSignal): Promise<{ feePresets: FeePresets }> => {
+    const now = Date.now();
+    if (feePresetsCache && now < feePresetsCache.expiresAt) return { feePresets: feePresetsCache.value };
+    const result = await request<{ feePresets: FeePresets }>('/api/flips/fee-presets', { signal });
+    feePresetsCache = { value: result.feePresets, expiresAt: Date.now() + 5 * 60_000 };
+    return result;
+  },
   flipOpportunities: (limit = 12, signal?: AbortSignal) => request<{ opportunities: FlipOpportunity[] }>(`/api/flips/opportunities?limit=${limit}`, { signal }),
   createFlip: (flip: Pick<Flip, 'title' | 'buyChannel' | 'boughtOn' | 'buyPrice'> & Partial<Pick<Flip, 'listingKey' | 'watchId' | 'buyCosts' | 'listedOn' | 'note'>>) => request<{ flip: Flip }>('/api/flips', json('POST', flip)),
   updateFlip: (id: number, patch: Partial<Omit<Flip, 'id' | 'createdAt' | 'updatedAt'>>) => request<{ flip: Flip }>(`/api/flips/${id}`, json('PATCH', patch)),
@@ -174,7 +237,11 @@ export const api = {
   flipPhotoUrl: (photoId: number) => `/api/flip-photos/${photoId}`,
   importFlipFromUrl: (url: string) => request<{ import: FlipImport }>('/api/flips/import/url', json('POST', { url }), 60_000),
   importFlipFromScreenshot: (image: Blob) => request<{ import: FlipImport }>('/api/flips/import/screenshot', { method: 'POST', headers: { 'content-type': image.type }, body: image }, 90_000),
-  saveFeePresets: (presets: FeePresets) => request<{ feePresets: FeePresets }>('/api/flips/fee-presets', json('PUT', presets)),
+  saveFeePresets: async (presets: FeePresets) => {
+    const result = await request<{ feePresets: FeePresets }>('/api/flips/fee-presets', json('PUT', presets));
+    feePresetsCache = { value: result.feePresets, expiresAt: Date.now() + 5 * 60_000 };
+    return result;
+  },
   olxCategories: (query: string, signal?: AbortSignal) => request<{ categories: OlxCategoryOption[] }>(`/api/marketplaces/olx/categories?${new URLSearchParams({ query })}`, { signal }),
   search: (filters: SearchFilters, signal?: AbortSignal) => request<ManualSearchResponse>('/api/search', { ...json('POST', filters), signal }, 90_000),
   marketResearch: (options: { page?: number; pageSize?: number; watchId?: string; status?: 'active' | 'ended' | 'superseded' } = {}, signal?: AbortSignal) => {
@@ -186,9 +253,28 @@ export const api = {
     const suffix = params.toString() ? `?${params.toString()}` : '';
     return request<MarketResearchData>(`/api/market-watches${suffix}`, { signal });
   },
-  createMarketWatch: (watch: MarketWatchInput) => request<{ watch: MarketWatch }>('/api/market-watches', json('POST', watch)),
-  updateMarketWatch: (id: string, patch: Partial<Pick<MarketWatch, 'name' | 'query' | 'enabled' | 'intervalHours' | 'terms' | 'excluded' | 'condition' | 'sources' | 'minPrice' | 'maxPrice' | 'shippingOnly' | 'typoVariants' | 'olxCategory'>>) => request<{ ok: true }>(`/api/market-watches/${encodeURIComponent(id)}`, json('PATCH', patch)),
-  deleteMarketWatch: (id: string) => request<{ ok: true }>(`/api/market-watches/${encodeURIComponent(id)}`, json('DELETE')),
+  marketWatchOptions: async (signal?: AbortSignal): Promise<{ watches: Array<{ id: string; name: string }> }> => {
+    const now = Date.now();
+    if (marketWatchOptionsCache && now < marketWatchOptionsCache.expiresAt) return { watches: marketWatchOptionsCache.value };
+    const result = await request<{ watches: Array<{ id: string; name: string }> }>('/api/market-watches/options', { signal });
+    marketWatchOptionsCache = { value: result.watches, expiresAt: Date.now() + 5 * 60_000 };
+    return result;
+  },
+  createMarketWatch: async (watch: MarketWatchInput) => {
+    const result = await request<{ watch: MarketWatch }>('/api/market-watches', json('POST', watch));
+    marketWatchOptionsCache = null;
+    return result;
+  },
+  updateMarketWatch: async (id: string, patch: Partial<Pick<MarketWatch, 'name' | 'query' | 'enabled' | 'intervalHours' | 'terms' | 'excluded' | 'condition' | 'sources' | 'minPrice' | 'maxPrice' | 'shippingOnly' | 'typoVariants' | 'olxCategory'>>) => {
+    const result = await request<{ ok: true }>(`/api/market-watches/${encodeURIComponent(id)}`, json('PATCH', patch));
+    marketWatchOptionsCache = null;
+    return result;
+  },
+  deleteMarketWatch: async (id: string) => {
+    const result = await request<{ ok: true }>(`/api/market-watches/${encodeURIComponent(id)}`, json('DELETE'));
+    marketWatchOptionsCache = null;
+    return result;
+  },
   scanMarketWatch: (id: string) => request<{ queued: boolean; message: string }>(`/api/market-watches/${encodeURIComponent(id)}/scan`, { method: 'POST' }),
   marketWatchTrend: (id: string, days = 90, signal?: AbortSignal) => request<MarketWatchTrend>(`/api/market-watches/${encodeURIComponent(id)}/trend?days=${days}`, { signal }),
   marketListingSnapshot: (id: number, signal?: AbortSignal) => request<{ snapshot: MarketListingSnapshot | null }>(`/api/market-listings/${id}/snapshot`, { signal }),
@@ -197,12 +283,22 @@ export const api = {
   marketSnapshotImageUrl: (imageId: number) => `/api/market-snapshot-images/${imageId}`,
   deleteWatch: (id: string) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('DELETE')),
   listingDetail: (key: string, watchId?: string | null) => request<ListingDetail>(`/api/listing-detail?key=${encodeURIComponent(key)}${watchId ? `&watchId=${encodeURIComponent(watchId)}` : ''}`),
-  externalPrice: (p: { key?: string; q?: string; price?: number }, signal?: AbortSignal) => {
+  externalPrice: async (p: { key?: string; q?: string; price?: number }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (p.key) params.set('key', p.key);
     if (p.q) params.set('q', p.q.trim().slice(0, 240));
     if (typeof p.price === 'number' && Number.isFinite(p.price) && p.price > 0) params.set('price', String(p.price));
-    return request<import('./types').ExternalPriceResponse>(`/api/external-price?${params}`, { signal });
+    const url = `/api/external-price?${params}`;
+    const now = Date.now();
+    const cached = externalPriceCache.get(url);
+    if (cached && now < cached.expiresAt) return cached.value;
+    const value = await request<import('./types').ExternalPriceResponse>(url, { signal });
+    if (externalPriceCache.size >= EXTERNAL_PRICE_CACHE_MAX) {
+      const oldest = externalPriceCache.keys().next().value;
+      if (oldest !== undefined) externalPriceCache.delete(oldest);
+    }
+    externalPriceCache.set(url, { value, expiresAt: Date.now() + 5 * 60_000 });
+    return value;
   },
   pcpartsMeta: (signal?: AbortSignal) => request<Record<string, unknown>>('/api/pcparts/meta', { signal }),
   pcpartsMarket: (cond = 'used', signal?: AbortSignal) => request<Record<string, unknown>>(`/api/pcparts/market?cond=${encodeURIComponent(cond)}`, { signal }),

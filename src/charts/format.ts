@@ -77,18 +77,21 @@ export function when(iso: string | null | undefined): string {
   return whenFmt.format(ms);
 }
 
+const axisDayFmt = new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "short", timeZone: "UTC" });
+const tipDayFmt = new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+
 /** Polish short day label for chart axes, as Scout writes them: "03 paź". */
 export function axisDay(isoDay: string): string {
   const ms = Date.parse(isoDay.length === 10 ? `${isoDay}T12:00:00Z` : isoDay);
   if (!Number.isFinite(ms)) return isoDay;
-  return new Date(ms).toLocaleDateString("pl-PL", { day: "2-digit", month: "short", timeZone: "UTC" }).replace(/\.$/, "");
+  return axisDayFmt.format(ms).replace(/\.$/, "");
 }
 
 /** The day in full for tooltips, the axis label plus the year: "03 paź 2026". */
 export function tipDay(isoDay: string): string {
   const ms = Date.parse(isoDay.length === 10 ? `${isoDay}T12:00:00Z` : isoDay);
   if (!Number.isFinite(ms)) return isoDay;
-  return new Date(ms).toLocaleDateString("pl-PL", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+  return tipDayFmt.format(ms);
 }
 
 /** House rule: fewer than five listings is a hint, not a price. */

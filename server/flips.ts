@@ -20,8 +20,8 @@ export const MAX_POSTING_PHOTO_BYTES = 1_500_000;
 export const LISTING_HOSTS: Record<ListingChannel, string> = { OLX: 'olx.pl', 'Allegro Lokalnie': 'allegrolokalnie.pl', Vinted: 'vinted.pl' };
 const MAX_LISTING_ERROR_CHARS = 500;
 
-// One image at a time and no decoded-image cache: the server is small.
-sharp.concurrency(1);
+// Keep libvips memory bounded on a 2 GB host while using 2 threads on a 4-vCPU box.
+sharp.concurrency(2);
 sharp.cache(false);
 
 /** Recognise the image by its bytes, never by the declared type. */
@@ -44,13 +44,18 @@ export function sniffImageMime(data: Uint8Array): 'image/jpeg' | 'image/png' | '
  */
 export async function toPostingJpeg(data: Uint8Array): Promise<Buffer> {
   try {
+    // Decode, orient, resize, and flatten once so quality step-downs never redo the heavy pipeline.
+    const { data: raw, info } = await sharp(data, { failOn: 'error', limitInputPixels: 100_000_000 })
+      .rotate()
+      .resize({ width: MAX_FLIP_PHOTO_EDGE, height: MAX_FLIP_PHOTO_EDGE, fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#ffffff' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
     let jpeg = Buffer.alloc(0);
+    const rawInput = { raw: { width: info.width, height: info.height, channels: info.channels } };
     for (const quality of [85, 75, 65, 55]) {
-      jpeg = await sharp(data, { failOn: 'error', limitInputPixels: 100_000_000 })
-        .rotate()
-        .resize({ width: MAX_FLIP_PHOTO_EDGE, height: MAX_FLIP_PHOTO_EDGE, fit: 'inside', withoutEnlargement: true })
-        .flatten({ background: '#ffffff' })
-        .jpeg({ quality, mozjpeg: true })
+      jpeg = await sharp(raw, rawInput)
+        .jpeg({ quality, mozjpeg: quality <= 65 })
         .toBuffer();
       if (jpeg.byteLength <= MAX_POSTING_PHOTO_BYTES) break;
     }
@@ -77,11 +82,16 @@ export async function toWebp(data: Uint8Array): Promise<Buffer> {
   try {
     const image = sharp(data, { failOn: 'error', limitInputPixels: 100_000_000 });
     const { format, width = 0, height = 0, orientation } = await image.metadata();
-    if (format === 'webp' && Math.max(width, height) <= MAX_FLIP_PHOTO_EDGE && (orientation ?? 1) === 1) return Buffer.from(data);
-    return await image
-      .rotate()
-      .resize({ width: MAX_FLIP_PHOTO_EDGE, height: MAX_FLIP_PHOTO_EDGE, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 85 })
+    const upright = (orientation ?? 1) === 1;
+    const fitsEdge = Math.max(width, height) <= MAX_FLIP_PHOTO_EDGE;
+    if (format === 'webp' && fitsEdge && upright) return Buffer.from(data);
+    let pipeline = upright ? image : image.rotate();
+    if (!fitsEdge) {
+      pipeline = pipeline.resize({ width: MAX_FLIP_PHOTO_EDGE, height: MAX_FLIP_PHOTO_EDGE, fit: 'inside', withoutEnlargement: true });
+    }
+    // effort: 2 is 3-4x faster than libwebp's default effort 4 with near-identical file size.
+    return await pipeline
+      .webp({ quality: 82, effort: 2 })
       .toBuffer();
   } catch {
     throw new ServiceError('The photo could not be read as an image', 415);
@@ -215,10 +225,42 @@ export function flipFromRow(row: Record<string, any>, photos: FlipPhoto[] = []):
  * statistics.
  */
 export class FlipStore {
+  private statements = new Map<string, any>();
+  private enrichedCache: { token: string; expiresAt: number; data: FlipsData } | null = null;
+
   constructor(private db: any, private onChange: (payload: Record<string, unknown>) => void = () => {}) {}
 
+  private stmt(sql: string) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  private assertFlipExists(flipId: number) {
+    if (!this.stmt('SELECT 1 FROM flips WHERE id = ?').get(flipId)) throw new ServiceError('Flip not found', 404);
+  }
+
+  /** Cached flip list enriched with pcparts market references, auto-invalidated on DB or pcparts epoch changes. */
+  listEnriched(externalPrice: ExternalPriceSource | null): FlipsData {
+    const extKey = externalPrice ? (externalPrice.cacheKey ? externalPrice.cacheKey() : null) : '';
+    if (extKey === null) return enrichFlipsWithMarketReference(this.list(), externalPrice);
+    const tc = Number((this.stmt('SELECT total_changes() AS tc').get() as { tc?: number } | undefined)?.tc ?? 0);
+    const dv = Number((this.stmt('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0);
+    const token = `${tc}:${dv}:${extKey}`;
+    const now = Date.now();
+    if (this.enrichedCache && this.enrichedCache.token === token && now < this.enrichedCache.expiresAt) {
+      return this.enrichedCache.data;
+    }
+    const data = enrichFlipsWithMarketReference(this.list(), externalPrice);
+    this.enrichedCache = { token, expiresAt: now + 15_000, data };
+    return data;
+  }
+
   feePresets(): FeePresets {
-    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(FEE_PRESETS_KEY) as { value?: string } | undefined;
+    const row = this.stmt('SELECT value FROM settings WHERE key = ?').get(FEE_PRESETS_KEY) as { value?: string } | undefined;
     if (!row?.value) return { ...DEFAULT_FEE_PRESETS };
     try { return normalizeFeePresets(JSON.parse(row.value)); } catch { return { ...DEFAULT_FEE_PRESETS }; }
   }
@@ -448,23 +490,32 @@ export class FlipStore {
   }
 
   async addPhoto(flipId: number, data: Uint8Array): Promise<FlipPhoto> {
-    this.get(flipId);
+    this.assertFlipExists(flipId);
     if (data.byteLength > MAX_FLIP_PHOTO_BYTES) throw new ServiceError('Photos can be at most 10 MB', 413);
     if (!sniffImageMime(data)) throw new ServiceError('Photos must be JPEG, PNG or WebP', 415);
     this.assertPhotoRoom(flipId);
     const webp = await toWebp(data);
     // Checked again after converting: other uploads may have landed meanwhile.
-    this.get(flipId);
-    this.assertPhotoRoom(flipId);
-    const position = Number((this.db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next FROM flip_photos WHERE flip_id = ?').get(flipId) as { next: number }).next);
-    const result = this.db.prepare('INSERT INTO flip_photos (flip_id, position, mime, data, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(flipId, position, 'image/webp', webp, webp.byteLength, new Date().toISOString());
-    this.revise(flipId);
+    this.db.exec('BEGIN IMMEDIATE');
+    let photoId = 0;
+    try {
+      this.assertFlipExists(flipId);
+      this.assertPhotoRoom(flipId);
+      const position = Number((this.stmt('SELECT COALESCE(MAX(position), -1) + 1 AS next FROM flip_photos WHERE flip_id = ?').get(flipId) as { next: number }).next);
+      const result = this.stmt('INSERT INTO flip_photos (flip_id, position, mime, data, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(flipId, position, 'image/webp', webp, webp.byteLength, new Date().toISOString());
+      photoId = Number(result.lastInsertRowid);
+      this.revise(flipId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
     this.onChange({ id: flipId });
-    return { id: Number(result.lastInsertRowid), mime: 'image/webp', byteSize: webp.byteLength };
+    return { id: photoId, mime: 'image/webp', byteSize: webp.byteLength };
   }
 
   private assertPhotoRoom(flipId: number) {
-    const count = Number((this.db.prepare('SELECT COUNT(*) AS count FROM flip_photos WHERE flip_id = ?').get(flipId) as { count: number }).count);
+    const count = Number((this.stmt('SELECT COUNT(*) AS count FROM flip_photos WHERE flip_id = ?').get(flipId) as { count: number }).count);
     if (count >= MAX_FLIP_PHOTOS) throw new ServiceError(`A flip can have at most ${MAX_FLIP_PHOTOS} photos`, 400);
   }
 
