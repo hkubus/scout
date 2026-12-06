@@ -65,7 +65,9 @@ test('conservatively verifies an exceptional listing description through DeepSee
 
   assert.deepEqual(result.decision, 'pass');
   const body = JSON.parse(String(requestInit?.body)) as Record<string, any>;
-  assert.equal(body.session_id, 'scout:listing-description-verification:v4');
+  assert.equal(body.session_id, 'scout:listing-description-verification:v5');
+  assert.match(body.messages[0].content, /do NOT require an explicit magic word like "sprawny"/i);
+  assert.match(body.messages[0].content, /describes normal use/i);
   assert.match(body.messages[0].content, /missing original box.*retail packaging.*receipt.*invoice.*warranty.*never a reason to reject/i);
   assert.match(body.messages[0].content, /bent pins.*artifacts/i);
   assert.match(body.messages[0].content, /empty box/i);

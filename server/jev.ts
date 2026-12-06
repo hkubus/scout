@@ -20,7 +20,7 @@ export const JEV_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
 export const DEFAULT_JEV_MODEL = '~typesafe/jev-latest';
 
 const JEV_RELEVANCE_SESSION_ID = 'scout:jev-relevance:v2';
-const JEV_VERIFICATION_SESSION_ID = 'scout:jev-verification:v3';
+const JEV_VERIFICATION_SESSION_ID = 'scout:jev-verification:v4';
 const JEV_TERM_MATCH_SESSION_ID = 'scout:jev-term-match:v1';
 const JEV_NEGOTIABILITY_SESSION_ID = 'scout:jev-negotiability:v1';
 const JEV_CONDITION_SESSION_ID = 'scout:jev-condition:v1';
@@ -46,6 +46,13 @@ export const RELEVANCE_UNSURE_HIGH = 0.6;
 
 /** Minimum Choice confidence for a verification verdict to stand without escalation. */
 export const VERIFICATION_MIN_CONFIDENCE = 0.6;
+
+/**
+ * Minimum Choice confidence for an unsure `reject` lean to skip vision escalation
+ * when gallery photos exist. Below 0.5 a 3-way choice is worse than a coin flip,
+ * so vision inspects the photos instead of blindly rejecting.
+ */
+export const VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE = 0.5;
 
 /**
  * Watch verification checks. An exclude check rejects only when Jev is
@@ -400,11 +407,11 @@ export async function verifyListingDescriptionWithJev(
       ...checkQuestions(checks, 'watch.checks'),
       verification: {
         type: 'choice',
-        instructions: 'Given `listing.title`, `listing.condition`, `listing.description`, and the sought item named by `watch.query`, is this second-hand listing safe to surface as a very strong or exceptional deal? Judge the stated condition, not the description length: marketplace descriptions are often one line, and a short but explicit statement that the item works is enough evidence. Read any language and tolerate missing diacritics or misspellings (e.g. Polish `sprawny`, `w pelni sprawny`, `dziala bez zarzutu`; Romanian `perfect functional`, `functioneaza perfect`; German `voll funktionsfähig`). Pickup, shipping, payment, or thank-you lines are neutral and neither add nor remove evidence. Missing original box, retail packaging, receipt, invoice, proof of purchase, or warranty on second-hand, OEM, or tray hardware (e.g. a CPU in a plastic blister/tray or a loose GPU) is normal on used marketplaces (OLX, Allegro Lokalnie, Vinted) and is NEVER a material problem or a reason to reject or mark unsure unless explicitly required by a watch check.',
+        instructions: 'Given `listing.title`, `listing.condition`, `listing.description`, and the sought item named by `watch.query`, is this second-hand listing safe to surface as a very strong or exceptional deal? Be pragmatic about normal Polish/EU marketplace listings (OLX, Allegro Lokalnie, Vinted): a listing does NOT need an explicit magic word like `sprawny` or `tested` to pass. Descriptions of normal use (e.g. used for gaming/work, low temperatures, upgrading or switching to a newer model), positive condition (good, very good, ideal, like new, new/unused), or standard OEM/tray hardware in a plastic blister/tray — with no disclosed defects or deal-breakers — are enough evidence to pass. Read any language and tolerate missing diacritics or misspellings (e.g. Polish `sprawny`, `w pelni sprawny`, `dziala bez zarzutu`, `stan idealny`, `bardzo dobry`, `uzywany do gier`, `nowy`; Romanian `perfect functional`, `functioneaza perfect`; German `voll funktionsfähig`). Pickup, shipping, payment, or thank-you lines are neutral and neither add nor remove evidence. Ordinary minor cosmetic wear on used items is normal. Missing original box, retail packaging, receipt, invoice, proof of purchase, warranty, or return policy on second-hand, OEM, or tray hardware (e.g. a CPU in a plastic blister/tray or a loose GPU) is normal and is NEVER a material problem or a reason to reject or mark unsure unless explicitly required by a watch check.',
         criteria: {
-          pass: 'The description explicitly states the item works (however briefly, in any language) and discloses no material defect or deal-breaker; the title identifies the sought item rather than an accessory or part. Missing box, retail packaging, receipt, invoice, or warranty does not block pass.',
-          reject: 'Only for genuine deal-breakers: explicit broken, damaged, defective, non-working, untested, bent pins, display artifacts, repair/for-parts, missing an essential functional component, account lock, water damage, misleading or bait pricing (e.g. price is for a different item in a bundle/list or per-piece bait), clear scam or fake/counterfeit/replica — or the listing is for an accessory, empty box, manual, sticker, part, or replacement component (fan, cooler, cooling, case, cable, adapter, battery) rather than the sought item itself, even when functional.',
-          unknown: 'Description missing, ambiguous, or contradictory, or it never states whether the item works (e.g. only pickup, price, or contact details). Do not infer safety from a low price, title, or general product knowledge.',
+          pass: 'The listing identifies the sought item (not an accessory, empty box, or part), describes normal use, working operation, or good/very good/ideal/like-new/new/unused condition (including OEM/tray items in a blister/tray) in any language, and discloses no material defect or deal-breaker. No explicit word like "sprawny" or mention of testing, box, receipt, warranty, or return policy is required.',
+          reject: 'Only for genuine deal-breakers: explicit broken, damaged, defective, non-working, untested, bent pins, display artifacts, repair/for-parts, missing an essential functional component, account or carrier lock, water damage, misleading or bait pricing (e.g. price is for a different item in a bundle/list or per-piece bait), clear scam or fake/counterfeit/replica — or the listing is for a wrong item, accessory, empty box, manual, sticker, part, or replacement component (fan, cooler, cooling, case, cable, adapter, battery) rather than the sought item itself, even when functional. Do not reject for ordinary minor cosmetic wear or missing box/packaging/receipt/warranty.',
+          unknown: 'Only when the description is genuinely missing, uninformative (e.g. only pickup, price, shipping, or contact details with no information about the item or its condition/use), ambiguous, or contradictory, or when an explicit watch require check cannot be confirmed. Do not infer safety solely from a low price or general product knowledge.',
         },
       },
     },

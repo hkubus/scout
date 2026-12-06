@@ -487,3 +487,46 @@ test('stale v3 cached rejection is invalidated by v4 input hash and re-verified 
     context.close();
   }
 });
+
+test('weak coin-flip Jev reject lean (0.44) with gallery photos escalates to vision, while confident reject skips vision', async () => {
+  const restore = aiEnv();
+  const context = fixture();
+  try {
+    seedWatch(context.db, 'gpu-watch', { query: 'GTX 1660 SUPER' });
+    seedListing(context.db, 'OLX', '22001', {
+      title: 'Karta graficzna MSI GeForce GTX 1660 SUPER Gaming X',
+      price: 380,
+      watchId: 'gpu-watch',
+      link: { typical_pln: 520, deal_strength: 4, deal_label: 'Very strong', typical_source: 'own-history', qualifies: 1 },
+    });
+    seedListing(context.db, 'OLX', '22002', {
+      title: 'Karta graficzna MSI GeForce GTX 1660 SUPER uszkodzona',
+      price: 250,
+      watchId: 'gpu-watch',
+      link: { typical_pln: 520, deal_strength: 5, deal_label: 'Exceptional', typical_source: 'own-history', qualifies: 1 },
+    });
+    serveOlx(context.state, [
+      olxOffer('22001', 'Karta graficzna MSI GeForce GTX 1660 SUPER Gaming X', 380, 'Karta używana wyłącznie do gier, wymieniam na nowszy model.'),
+      olxOffer('22002', 'Karta graficzna MSI GeForce GTX 1660 SUPER uszkodzona', 250, 'Karta wyświetla artefakty, sprzedaję jako uszkodzoną na części.'),
+    ]);
+
+    context.state.jev = async (ctx) => /artefakty/i.test(ctx.description ?? '')
+      ? { decision: 'reject', confidence: 0.92, unsure: false }
+      : { decision: 'reject', confidence: 0.44, unsure: true };
+    context.state.vision = async () => ({ decision: 'pass', confidence: 0.88, issues: [], imagesSeen: 1 });
+
+    // Weak 0.44 reject lean with photos escalates to vision and passes.
+    const rescued = await context.service.verifyListingForAgent('OLX:22001');
+    assert.equal(rescued.status, 'pass');
+    assert.equal(context.calls.vision.length, 1);
+
+    // Confident 0.92 reject skips vision and stays rejected.
+    const rejected = await context.service.verifyListingForAgent('OLX:22002');
+    assert.equal(rejected.status, 'reject');
+    assert.equal(context.calls.vision.length, 1);
+    assert.deepEqual(dealsForAgent(context.service).deals.map((deal) => deal.id), ['OLX:22001']);
+  } finally {
+    restore();
+    context.close();
+  }
+});

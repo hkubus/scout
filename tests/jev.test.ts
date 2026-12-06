@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_JEV_MODEL, EXCLUDE_CHECK_MIN_CONFIDENCE, FUZZY_MATCH_MIN_CONFIDENCE, JEV_DECISIONS_URL, NEGOTIABILITY_MIN_CONFIDENCE, RELEVANCE_UNSURE_HIGH, RELEVANCE_UNSURE_LOW, VERIFICATION_MIN_CONFIDENCE, classifyConditionMatchWithJev, classifyListingRelevanceWithJev, classifyNegotiabilityWithJev, classifyTermMatchWithJev, classifyWatchVariantWithJev, isFuzzyMatchUnsure, isNegotiabilityUnsure, isRelevanceUnsure, isVerificationUnsure, resolveJevModel, verifyListingDescriptionWithJev, classifyChecksWithJev, summarizeCheckResults } from '../server/jev';
-import { DEFAULT_VISION_MODEL, VISION_MAX_IMAGES, classifyListingRelevanceWithVision, isPackagingOrWarrantyOnlyReject, resolveVisionModel, verifyListingDescriptionWithVision } from '../server/vision';
+import { DEFAULT_JEV_MODEL, EXCLUDE_CHECK_MIN_CONFIDENCE, FUZZY_MATCH_MIN_CONFIDENCE, JEV_DECISIONS_URL, NEGOTIABILITY_MIN_CONFIDENCE, RELEVANCE_UNSURE_HIGH, RELEVANCE_UNSURE_LOW, VERIFICATION_MIN_CONFIDENCE, VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE, classifyConditionMatchWithJev, classifyListingRelevanceWithJev, classifyNegotiabilityWithJev, classifyTermMatchWithJev, classifyWatchVariantWithJev, isFuzzyMatchUnsure, isNegotiabilityUnsure, isRelevanceUnsure, isVerificationUnsure, resolveJevModel, verifyListingDescriptionWithJev, classifyChecksWithJev, summarizeCheckResults } from '../server/jev';
+import { DEFAULT_VISION_MODEL, VISION_MAX_IMAGES, classifyListingRelevanceWithVision, isPackagingOrWarrantyOnlyReject, isParanoidNonIssueOnly, resolveVisionModel, verifyListingDescriptionWithVision } from '../server/vision';
 
 const relevanceContext = {
   marketplace: 'OLX' as const,
@@ -101,12 +101,16 @@ test('verifies a description through a Jev Choice with confidence', async () => 
   assert.deepEqual(result, { decision: 'pass', confidence: 0.82, unsure: false });
   const body = JSON.parse(String(requestInit?.body)) as Record<string, any>;
   assert.equal(body.model, '~typesafe/jev-latest');
-  assert.equal(body.session_id, 'scout:jev-verification:v3');
+  assert.equal(body.session_id, 'scout:jev-verification:v4');
   assert.deepEqual(Object.keys(body.questions.verification.criteria).sort(), ['pass', 'reject', 'unknown']);
+  assert.match(body.questions.verification.instructions, /does NOT need an explicit magic word like `sprawny`/i);
+  assert.match(body.questions.verification.instructions, /descriptions of normal use/i);
   assert.match(body.questions.verification.instructions, /missing original box.*retail packaging.*receipt.*invoice.*warranty.*never/i);
+  assert.match(body.questions.verification.criteria.pass, /normal use/i);
   assert.match(body.questions.verification.criteria.reject, /empty box/i);
   assert.match(body.questions.verification.criteria.reject, /bent pins/i);
   assert.match(body.questions.verification.criteria.reject, /bait pricing/i);
+  assert.equal(VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE, 0.5);
 });
 
 test('treats unknown verdicts and low confidence as unsure', () => {
@@ -225,7 +229,7 @@ test('escalates verification to vision with gallery photos as image parts', asyn
   assert.deepEqual(result, { decision: 'pass', confidence: 0.77, issues: [], imagesSeen: VISION_MAX_IMAGES });
   const body = JSON.parse(String(requestInit?.body)) as Record<string, any>;
   assert.equal(body.model, 'openai/gpt-4o-mini');
-  assert.equal(body.session_id, 'scout:vision-verification:v2');
+  assert.equal(body.session_id, 'scout:vision-verification:v3');
   assert.equal(body.response_format.json_schema.strict, true);
   assert.deepEqual(body.reasoning, { effort: 'none' });
   assert.deepEqual(body.provider, { require_parameters: true });
@@ -505,6 +509,9 @@ test('vision verification prompt forbids rejecting for missing box/warranty and 
   assert.equal(result.decision, 'pass');
   assert.equal(result.imagesSeen, 3);
   assert.match(systemPrompt, /missing original box.*retail packaging.*receipt.*invoice.*warranty.*never a reason to reject/i);
+  assert.match(systemPrompt, /absence of photos showing the item installed, powered on, running/i);
+  assert.match(systemPrompt, /LGA\/AM5.*no pins/i);
+  assert.match(systemPrompt, /iCloud\/activation\/carrier lock/i);
   assert.match(systemPrompt, /blister\/tray/i);
   assert.match(systemPrompt, /reject only for genuine deal-breakers/i);
   assert.match(systemPrompt, /bent pins/i);
@@ -514,25 +521,31 @@ test('vision verification prompt forbids rejecting for missing box/warranty and 
   assert.match(systemPrompt, /counterfeit/i);
 });
 
-test('vision tiebreak never rejects a CPU in a plastic blister solely for missing box or warranty, but still rejects empty box or bent pins', async () => {
+test('vision tiebreak upgrades paranoid non-issue verdicts to pass, while strictly preserving genuine deal-breakers and watch checks', async () => {
   const baseInput = {
     marketplace: 'OLX',
     title: 'AMD Ryzen 7 7800X3D',
     condition: 'Używane',
-    description: 'Sprawny, wersja OEM/tray w blistrze, bez pudełka i gwarancji.',
+    description: 'Procesor AMD Ryzen 7 7800X3D, używany przez pół roku w idealnie chłodzonym zestawie. Używany wyłącznie do gier, temperatura nigdy nie przekroczyła 62 stopni.',
     query: 'Ryzen 7 7800X3D',
     imageUrls: ['https://img.example/1.jpg', 'https://img.example/2.jpg', 'https://img.example/3.jpg'],
   };
   const runWithPayload = (
     payload: { verdict: 'pass' | 'reject' | 'unknown'; confidence: number; issues: string[] },
-    checks?: Array<{ text: string; mode: 'require' | 'exclude' }>,
+    options?: { checks?: Array<{ text: string; mode: 'require' | 'exclude' }>; imageUrls?: string[]; title?: string; description?: string | null },
   ) => verifyListingDescriptionWithVision(
-    { ...baseInput, ...(checks ? { checks } : {}) },
+    {
+      ...baseInput,
+      ...(options?.title !== undefined ? { title: options.title } : {}),
+      ...(options?.description !== undefined ? { description: options.description } : {}),
+      ...(options?.imageUrls !== undefined ? { imageUrls: options.imageUrls } : {}),
+      ...(options?.checks ? { checks: options.checks } : {}),
+    },
     { apiKey: 'sk-or-v1-test' },
     () => Promise.resolve(Response.json({ choices: [{ message: { content: JSON.stringify(payload) } }] })),
   );
 
-  // Exact production incident payload from OLX:1116400532 must NOT result in reject.
+  // Production incident OLX:1116400532 (blister CPU without box/warranty) upgrades cleanly to pass.
   const incident = await runWithPayload({
     verdict: 'reject',
     confidence: 0.95,
@@ -543,44 +556,145 @@ test('vision tiebreak never rejects a CPU in a plastic blister solely for missin
       'no visible damage but missing essential original packaging and warranty reduces deal quality',
     ],
   });
-  assert.notEqual(incident.decision, 'reject');
-  assert.equal(incident.decision, 'unknown');
+  assert.equal(incident.decision, 'pass');
+  assert.deepEqual(incident.issues, []);
   assert.equal(incident.imagesSeen, 3);
 
-  // Polish no-box/no-warranty reasoning is also never rejected.
+  // Polish no-box/no-warranty reasoning upgrades cleanly to pass.
   const polish = await runWithPayload({
     verdict: 'reject',
     confidence: 0.85,
     issues: ['brak oryginalnego pudełka i gwarancji, procesor w blistrze'],
   });
-  assert.equal(polish.decision, 'unknown');
+  assert.equal(polish.decision, 'pass');
+  assert.deepEqual(polish.issues, []);
 
-  // If the watch explicitly requires original packaging, keep the reject.
+  // Production case 1: normal-use Ryzen 7800X3D where Vision demands installed photo, warranty/return policy, and AM5 pins.
+  const ryzenNormalUse = await runWithPayload({
+    verdict: 'unknown',
+    confidence: 0.65,
+    issues: [
+      'No photo of the CPU installed or running; cannot confirm it is functional',
+      'No mention of testing, warranty, or return policy',
+      'Pins are not clearly visible in the second photo to confirm they are intact and undamaged',
+    ],
+  });
+  assert.equal(ryzenNormalUse.decision, 'pass');
+  assert.deepEqual(ryzenNormalUse.issues, []);
+
+  // Production case 2: Ryzen 7800X3D where Vision sees CPU and no damage, only complains functionality isn't demonstrated.
+  const ryzenNoDemo = await runWithPayload({
+    verdict: 'unknown',
+    confidence: 0.6,
+    issues: [
+      'Photos show the CPU and pins, but functionality is not demonstrated (no test, no system photo).',
+      'No clear evidence of damage or defect, but also no proof of working condition.',
+    ],
+  });
+  assert.equal(ryzenNoDemo.decision, 'pass');
+  assert.deepEqual(ryzenNoDemo.issues, []);
+
+  // Production case 3: OEM/tray CPU listed as 'nowy' in a plastic tray without original box.
+  const ryzenNewTray = await runWithPayload(
+    {
+      verdict: 'unknown',
+      confidence: 0.62,
+      issues: ["'nowy' (new) in a plastic tray without original box is inconsistent"],
+    },
+    { title: 'AMD Ryzen 7 7800X3D – nowy procesor', description: 'Nowy procesor OEM w tacce.' },
+  );
+  assert.equal(ryzenNewTray.decision, 'pass');
+  assert.deepEqual(ryzenNewTray.issues, []);
+
+  // Production case 4: Vision returns unknown with empty issues after seeing photos -> upgrades to pass.
+  const i5EmptyIssues = await runWithPayload(
+    { verdict: 'unknown', confidence: 0.55, issues: [] },
+    { title: 'Procesor i5 12400f', description: 'Sprzedam procesor i5 12400f.', imageUrls: ['https://img.example/i5.jpg'] },
+  );
+  assert.equal(i5EmptyIssues.decision, 'pass');
+  assert.deepEqual(i5EmptyIssues.issues, []);
+
+  // Without photos (imagesSeen === 0), unknown with empty issues MUST stay unknown.
+  const unknownNoPhotos = await runWithPayload(
+    { verdict: 'unknown', confidence: 0.55, issues: [] },
+    { imageUrls: [] },
+  );
+  assert.equal(unknownNoPhotos.decision, 'unknown');
+
+  // Production case 5: iPhone 15 Pro without screen-on photo or visual proof of no iCloud lock.
+  const iphoneParanoid = await runWithPayload(
+    {
+      verdict: 'unknown',
+      confidence: 0.6,
+      issues: [
+        'No photo of screen on or device functionality shown',
+        'Cannot confirm no iCloud/activation lock from photos',
+      ],
+    },
+    { title: 'iPhone 15 pro 128gb', description: 'Stan idealny, używany w etui.' },
+  );
+  assert.equal(iphoneParanoid.decision, 'pass');
+  assert.deepEqual(iphoneParanoid.issues, []);
+
+  // If the watch explicitly requires a check, NEVER override reject or unknown.
   const requiredBox = await runWithPayload(
     { verdict: 'reject', confidence: 0.9, issues: ['text discloses no original box'] },
-    [{ text: 'includes original box', mode: 'require' }],
+    { checks: [{ text: 'includes original box', mode: 'require' }] },
   );
   assert.equal(requiredBox.decision, 'reject');
 
-  // Genuine deal-breakers MUST still be rejected.
+  const requiredUnlocked = await runWithPayload(
+    { verdict: 'unknown', confidence: 0.6, issues: ['Cannot confirm no iCloud/activation lock from photos'] },
+    { checks: [{ text: 'iCloud unlocked confirmed', mode: 'require' }] },
+  );
+  assert.equal(requiredUnlocked.decision, 'unknown');
+
+  const excludeCheck = await runWithPayload(
+    { verdict: 'reject', confidence: 0.95, issues: ['no original box'] },
+    { checks: [{ text: 'OEM tray version', mode: 'exclude' }] },
+  );
+  assert.equal(excludeCheck.decision, 'reject');
+
+  // Genuine deal-breakers MUST still be rejected and never trigger either guard.
   for (const issues of [
     ['empty box only, no CPU included'],
+    ['empty plastic tray only, no CPU included'],
     ['samo pudełko bez procesora'],
     ['empty box, no warranty'],
     ['photos show bent pins on the CPU'],
     ['no original box and bent pins visible in photo 2'],
     ['no original box', 'visible bent pins on bottom'],
     ['untested CPU without original box'],
+    ['seller states CPU is untested and sold without box'],
     ['cooler only, not the CPU'],
     ['price is bait for a cheaper item in the bundle'],
     ['no box, missing backplate'],
     ['no warranty', 'GPU shows artifacts in screenshot'],
     ['no receipt', 'suspected counterfeit'],
     ['no original box', 'coil whine under load'],
+    ['shattered glass on display', 'no photo of screen on'],
+    ['cracked glass on back of iPhone; cannot confirm no iCloud lock'],
+    ['iCloud activation lock visible on screen'],
+    ['screen does not turn on'],
+    ['for parts or repair'],
+    ['wrong item: listing is for RTX 3060, watch asks for RTX 4070'],
     [],
   ]) {
     const res = await runWithPayload({ verdict: 'reject', confidence: 0.95, issues });
     assert.equal(res.decision, 'reject', `expected reject for issues: ${JSON.stringify(issues)}`);
-    assert.equal(isPackagingOrWarrantyOnlyReject(issues), false, `guard must not fire for: ${JSON.stringify(issues)}`);
+    assert.equal(isPackagingOrWarrantyOnlyReject(issues), false, `packaging guard must not fire for: ${JSON.stringify(issues)}`);
+    assert.equal(isParanoidNonIssueOnly(issues), false, `paranoid guard must not fire for: ${JSON.stringify(issues)}`);
+  }
+
+  // Genuine ambiguity / contradiction unknowns MUST remain unknown.
+  for (const issues of [
+    ['description contradicts photos: title says 7800X3D but photo shows 5800X'],
+    ['photos are too blurry to identify the item'],
+    ['listing only has stock photos and no description'],
+    ['seller states item is untested'],
+  ]) {
+    const res = await runWithPayload({ verdict: 'unknown', confidence: 0.5, issues });
+    assert.equal(res.decision, 'unknown', `expected unknown for issues: ${JSON.stringify(issues)}`);
+    assert.equal(isParanoidNonIssueOnly(issues), false, `paranoid guard must not fire for: ${JSON.stringify(issues)}`);
   }
 });

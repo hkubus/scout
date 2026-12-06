@@ -190,14 +190,15 @@ function dealCandidate(listingId: string, db?: any) {
 }
 const detailPage = (description: string) => `<meta property="og:description" content="${description}"><meta property="og:image" content="https://ireland.apollo.olxcdn.com/v1/files/abc-PL/image;s=644x461">`;
 
-test('verification: an unsure reject stands without vision; an unsure pass or unknown still escalates', async () => {
+test('verification: moderate unsure reject or reject without photos skips vision; weak coin-flip reject lean with photos escalates alongside unsure pass and unknown', async () => {
   const restore = liveJevEnv();
   const vision: string[] = [];
   const context = fixture({
-    verifyListingDescriptionWithJev: async (ctx: any) => /cracked/i.test(ctx.description) ? { decision: 'reject', confidence: 0.45, unsure: true, issues: ['cracked screen'] }
-      : /maybe/.test(ctx.description) ? { decision: 'pass', confidence: 0.55, unsure: true }
-        : { decision: 'unknown', confidence: 0.3, unsure: true },
-    verifyListingDescriptionWithVision: async (input: any) => { vision.push(input.description); return { decision: 'pass', confidence: 0.8, issues: [], imagesSeen: 1 }; },
+    verifyListingDescriptionWithJev: async (ctx: any) => /cracked/i.test(ctx.description) ? { decision: 'reject', confidence: 0.55, unsure: true, issues: ['cracked screen'] }
+      : /coinflip/i.test(ctx.description) ? { decision: 'reject', confidence: 0.44, unsure: true }
+        : /maybe/.test(ctx.description) ? { decision: 'pass', confidence: 0.55, unsure: true }
+          : { decision: 'unknown', confidence: 0.3, unsure: true },
+    verifyListingDescriptionWithVision: async (input: any) => { vision.push(input.description); return { decision: 'pass', confidence: 0.8, issues: [], imagesSeen: input.imageUrls.length }; },
     classifyNegotiabilityWithJev: async () => ({ decision: 'fixed', confidence: 0.9, unsure: false }),
   });
   try {
@@ -207,16 +208,29 @@ test('verification: an unsure reject stands without vision; an unsure pass or un
     assert.deepEqual(vision, []);
     const stored = context.db.prepare("SELECT ai_description_verification_status AS status, ai_description_verification_json AS json FROM listings WHERE listing_id = 'cracked'").get() as { status: string; json: string };
     assert.equal(stored.status, 'reject');
-    assert.equal(JSON.parse(stored.json).summary, 'Jev leaned reject (confidence 0.45); vision skipped.');
+    assert.equal(JSON.parse(stored.json).summary, 'Jev leaned reject (confidence 0.55); vision skipped.');
     assert.deepEqual(JSON.parse(stored.json).issues, ['cracked screen']);
     const log = context.db.prepare("SELECT jev_unsure, vision_verdict, vision_error FROM jev_shadow_log WHERE task = 'verification'").all() as Array<Record<string, unknown>>;
     assert.deepEqual(log.map((row) => ({ ...row })), [{ jev_unsure: 1, vision_verdict: null, vision_error: null }]);
+
+    // A weak coin-flip reject lean (0.44 < 0.50) WITH photos escalates to vision instead of blindly rejecting.
+    page = detailPage('Coinflip GPU description.');
+    assert.equal(await context.service.verifyHighPriorityDealOnce(dealCandidate('coinflip-photos', context.db)), true);
+    assert.deepEqual(vision, ['Coinflip GPU description.']);
+
+    // Without gallery photos, even a weak reject lean skips vision.
+    page = '<meta property="og:description" content="Coinflip without photos.">';
+    assert.equal(await context.service.verifyHighPriorityDealOnce(dealCandidate('coinflip-nophotos', context.db)), false);
+    assert.deepEqual(vision, ['Coinflip GPU description.']);
+    const noPhotoStored = context.db.prepare("SELECT ai_description_verification_status AS status, ai_description_verification_json AS json FROM listings WHERE listing_id = 'coinflip-nophotos'").get() as { status: string; json: string };
+    assert.equal(noPhotoStored.status, 'reject');
+    assert.equal(JSON.parse(noPhotoStored.json).summary, 'Jev leaned reject (confidence 0.44); vision skipped.');
 
     page = detailPage('maybe works');
     assert.equal(await context.service.verifyHighPriorityDealOnce(dealCandidate('maybe')), true);
     page = detailPage('no idea');
     assert.equal(await context.service.verifyHighPriorityDealOnce(dealCandidate('unsure')), true);
-    assert.deepEqual(vision, ['maybe works', 'no idea']);
+    assert.deepEqual(vision, ['Coinflip GPU description.', 'maybe works', 'no idea']);
   } finally {
     restore();
     context.close();

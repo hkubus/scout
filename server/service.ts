@@ -10,7 +10,7 @@ import { DeliveryRejectedError, assertDeliveryResponse, buildDiscordEmbed, build
 import { SearchConfigError, buildMarketplaceSearchUrl, buildOlxCategoryFacetsUrl, buildOlxFriendlyLinksUrl, buildOlxSearchApiUrl, createAllegroLokalnieAdapter, createOlxJsonAdapter, createPublicAdapter, createVintedJsonAdapter, exponentialBackoff, isMarketplaceImageUrl, parseListingDescription, parseListingImageUrls, parseOfferPage, parseShippingAvailability, validateSearchUrl, type AllegroApiFetchResult, type ConnectorAdapter, type ConnectorPathReporter, type ListingAvailability, type Marketplace, type NormalizedListing, type OlxApiFetchResult, type OlxCategory, type OlxCategoryFacet, type OlxSearchPathParams, type SellerType, parseOlxCategoryFacets, type ListingDetailResult, type SellerListingsPage, allegroSellerProfileUrl, olxSellerListingsUrl, parseAllegroSellerProfile, parseOlxSellerListings, parseVintedWardrobe, vintedWardrobeUrl, parseOlxFriendlyLinks, resolveOlxSearchPath, type VintedApiFetchResult, type VintedPageFetchResult, olxDetailHint, setOlxDetailHint } from './marketplaces';
 import { MarketplaceSessionValidationError, SESSION_CHECK_URLS, classifySessionCheck, parseMarketplaceStorageState, type MarketplaceStorageState, type SessionCheckOutcome } from './marketplace-sessions';
 import { DEFAULT_DEEPSEEK_MODEL, classifyListingRelevanceWithDeepSeek, suggestVariantGroupsWithDeepSeek, writeResaleListingWithDeepSeek, legacyListingRelevanceInputHash, listingConditionMatchInputHash, listingDescriptionVerificationInputHash, listingNegotiabilityInputHash, listingVariantInputHash, listingRelevanceInputHash, listingTermMatchInputHash, normalizeOpenRouterModel, DeepSeekError, parseStoredListingDescriptionVerification, parseVerificationChecks, verifyListingDescriptionWithDeepSeek, type ListingDescriptionVerificationContext, type ListingRelevanceContext, type VerificationCheck } from './ai';
-import { DEFAULT_JEV_MODEL, JevError, classifyConditionMatchWithJev, classifyListingRelevanceWithJev, classifyNegotiabilityWithJev, classifyTermMatchWithJev, classifyChecksWithJev, classifyWatchVariantWithJev, summarizeCheckResults, checkIssue, verifyListingDescriptionWithJev, type JevRelevanceJudgment, type JevVerificationJudgment } from './jev';
+import { DEFAULT_JEV_MODEL, JevError, VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE, classifyConditionMatchWithJev, classifyListingRelevanceWithJev, classifyNegotiabilityWithJev, classifyTermMatchWithJev, classifyChecksWithJev, classifyWatchVariantWithJev, summarizeCheckResults, checkIssue, verifyListingDescriptionWithJev, type JevRelevanceJudgment, type JevVerificationJudgment } from './jev';
 import { DEFAULT_VISION_MODEL, VisionError, classifyListingRelevanceWithVision, readPurchaseScreenshotWithVision, resolveVisionModel, verifyListingDescriptionWithVision, visionToVerification } from './vision';
 import { MAX_FLIP_PHOTO_BYTES, flipFromRow, sniffImageMime, toWebp } from './flips';
 import { InboxError, MarketplaceInbox, hasRefreshToken, isSessionRenewalRequest, withoutRefreshTokens } from './inbox';
@@ -1697,17 +1697,18 @@ export class ScoutService {
   }
 
   /**
-   * Live description verification (Phase 2): Jev decides; an unsure pass or
-   * unknown, or a Jev failure, escalates to exactly one vision call over the
-   * gallery photos. An unsure reject stands without vision: vision can only
-   * release the alert by passing, and it agreed with every reject lean on
-   * the owner's data. When vision fails after an unsure Jev answer, Jev's
-   * lean decides; when Jev failed too, the error propagates so the caller
-   * keeps the fail-open alert behavior for provider outages. `basis` says
-   * what the verdict rests on, for description_verification_cache: 'text'
-   * (Jev alone, reusable by any listing with the input), 'photos' (vision
-   * saw this listing's gallery) or null (a lean after a failed tiebreak,
-   * not kept).
+   * Live description verification (Phase 2): Jev decides; an unsure pass,
+   * unknown, weak coin-flip reject lean (< VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE
+   * when gallery photos exist), or a Jev failure escalates to exactly one
+   * vision call over the gallery photos. Confident rejects (>= VERIFICATION_MIN_CONFIDENCE),
+   * moderate reject leans (>= VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE), and
+   * reject leans without gallery photos stand without vision. When vision fails
+   * after an unsure Jev answer, Jev's lean decides; when Jev failed too, the
+   * error propagates so the caller keeps the fail-open alert behavior for
+   * provider outages. `basis` says what the verdict rests on, for
+   * description_verification_cache: 'text' (Jev alone, reusable by any listing
+   * with the input), 'photos' (vision saw this listing's gallery) or null (a
+   * lean after a failed tiebreak, not kept).
    */
   private async verifyDescriptionLive(
     context: ListingDescriptionVerificationContext,
@@ -1747,18 +1748,24 @@ export class ScoutService {
         return { verification, basis: 'text' };
       }
       if (judgment.decision === 'reject') {
-        this.logJevLive('verification', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true });
-        const confidence = judgment.confidence === null ? 'none' : judgment.confidence.toFixed(2);
-        return {
-          verification: {
-            decision: 'reject',
-            confidence: judgment.confidence ?? 0,
-            summary: `Jev leaned reject (confidence ${confidence}); vision skipped.`,
-            issues: judgment.issues ?? [],
-            evidence: [],
-          },
-          basis: 'text',
-        };
+        const hasPhotos = galleryImageUrls.length > 0;
+        const weakRejectLean = judgment.confidence === null
+          || !Number.isFinite(judgment.confidence)
+          || judgment.confidence < VERIFICATION_REJECT_SKIP_VISION_CONFIDENCE;
+        if (!hasPhotos || !weakRejectLean) {
+          this.logJevLive('verification', inputHash, live, startedAt, { jevAnswer: judgment, jevConfidence: judgment.confidence, jevUnsure: true });
+          const confidence = judgment.confidence === null ? 'none' : judgment.confidence.toFixed(2);
+          return {
+            verification: {
+              decision: 'reject',
+              confidence: judgment.confidence ?? 0,
+              summary: `Jev leaned reject (confidence ${confidence}); vision skipped.`,
+              issues: judgment.issues ?? [],
+              evidence: [],
+            },
+            basis: 'text',
+          };
+        }
       }
     } catch (error) {
       jevFailed = error instanceof Error ? error.message : String(error);
