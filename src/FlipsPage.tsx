@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Check, Download, ExternalLink, ImagePlus, Link2, LoaderCircle, Megaphone, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sparkles, Trash2, Wallet, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, BarChart3, Check, Download, ExternalLink, ImagePlus, Link2, LoaderCircle, Megaphone, Pencil, Plus, RotateCcw, Send, Sparkles, Trash2, Wallet, X } from "lucide-react";
 import { api, forgetInFlightGets } from "./api";
 import { subscribe, subscribeStatus } from "./events";
 import {
@@ -41,7 +41,7 @@ import { formatSignedPln } from "./flipStats";
 
 const LazyFlipStatsPanel = lazy(() => import("./FlipStatsPanel").then((m) => ({ default: m.FlipStatsPanel })));
 import type { ExternalPriceFigure, Flip, FlipImport, FlipOpportunity, FlipPhoto, ResaleListingDraft, Watch } from "./types";
-import { PageHeader } from "./ui";
+import { ActionMenu, PageHeader } from "./ui";
 
 type ToastType = "success" | "error" | "info";
 
@@ -70,23 +70,7 @@ const formatDay = (day: string) => {
 };
 
 function RowMenu({ label, items }: { label: string; items: Array<{ label: string; icon: React.ReactNode; danger?: boolean; onSelect: () => void }> }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="menu-anchor">
-      <button className="icon-button" aria-label={label} title="More actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-        <MoreHorizontal size={17} />
-      </button>
-      {open ? (
-        <div className="action-menu" role="menu">
-          {items.map((item) => (
-            <button key={item.label} role="menuitem" className={item.danger ? "danger-action" : undefined} onClick={() => { setOpen(false); item.onSelect(); }}>
-              {item.icon}{item.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
+  return <ActionMenu label={label} items={items} iconSize={17} />;
 }
 
 function ChannelToggles({ value, onChange, exclude = [] }: { value: FlipChannel[]; onChange: (next: FlipChannel[]) => void; exclude?: FlipChannel[] }) {

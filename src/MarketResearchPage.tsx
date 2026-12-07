@@ -9,7 +9,6 @@ import {
   ExternalLink,
   Eye,
   LoaderCircle,
-  MoreHorizontal,
   Pause,
   Play,
   Plus,
@@ -26,7 +25,7 @@ import { marketWatchInputFromListing } from "./presets";
 import { OlxCategoryPicker } from "./OlxCategoryPicker";
 import { PriceSparkline } from "./PriceSparkline";
 import { dayMonthYear, formatDate, mediumDateShortTime } from "./format";
-import { formatPln, ListingThumbnail, PageHeader, SelectControl } from "./ui";
+import { ActionMenu, CONDITION_OPTIONS, formatPln, ListingThumbnail, PageHeader, SelectControl } from "./ui";
 import type {
   Marketplace,
   MarketListingSnapshot,
@@ -79,7 +78,6 @@ export default function MarketResearchPage({
   const [watchPreset, setWatchPreset] = useState<MarketWatchInput | null>(null);
   const [dialogNonce, setDialogNonce] = useState(0);
   const [trendWatch, setTrendWatch] = useState<MarketWatch | null>(null);
-  const [menuWatch, setMenuWatch] = useState<string | null>(null);
   const loadSequence = useRef(0);
   const loadController = useRef<AbortController | null>(null);
 
@@ -200,19 +198,17 @@ export default function MarketResearchPage({
                 <span><Clock3 size={14} />{watch.totalListings} tracked · {watch.endedListings} ended · {watch.enabled ? `next ${watch.nextScan}` : "paused"}</span>
                 <div>
                   <button className="icon-button" title="Price trend" aria-label={`Price trend for ${watch.name}`} onClick={() => setTrendWatch(watch)}><BarChart3 size={16} /></button>
-                  <div className="menu-anchor">
-                    <button className="icon-button" title="More actions" aria-label={`More actions for ${watch.name}`} aria-haspopup="menu" aria-expanded={menuWatch === watch.id} disabled={busyIds.has(watch.id)} onClick={() => setMenuWatch((current) => current === watch.id ? null : watch.id)}>
-                      {busyIds.has(watch.id) ? <LoaderCircle size={16} className="spin" /> : <MoreHorizontal size={17} />}
-                    </button>
-                    {menuWatch === watch.id ? (
-                      <div className="action-menu" role="menu">
-                        <button role="menuitem" disabled={!watch.enabled} onClick={() => { setMenuWatch(null); void scan(watch); }}><RefreshCw size={15} />Scan now</button>
-                        <button role="menuitem" onClick={() => { setMenuWatch(null); openEdit(watch); }}><SlidersHorizontal size={15} />Edit filters</button>
-                        <button role="menuitem" onClick={() => { setMenuWatch(null); void toggle(watch); }}>{watch.enabled ? <Pause size={15} /> : <Play size={15} />}{watch.enabled ? "Pause" : "Resume"}</button>
-                        <button role="menuitem" className="danger-action" onClick={() => { setMenuWatch(null); void remove(watch); }}><Trash2 size={15} />Delete</button>
-                      </div>
-                    ) : null}
-                  </div>
+                  <ActionMenu
+                    label={`More actions for ${watch.name}`}
+                    busy={busyIds.has(watch.id)}
+                    iconSize={17}
+                    items={[
+                      { label: "Scan now", icon: <RefreshCw size={15} />, disabled: !watch.enabled, onSelect: () => void scan(watch) },
+                      { label: "Edit filters", icon: <SlidersHorizontal size={15} />, onSelect: () => openEdit(watch) },
+                      { label: watch.enabled ? "Pause" : "Resume", icon: watch.enabled ? <Pause size={15} /> : <Play size={15} />, onSelect: () => void toggle(watch) },
+                      { label: "Delete", icon: <Trash2 size={15} />, danger: true, onSelect: () => void remove(watch) },
+                    ]}
+                  />
                 </div>
               </div>
             </article>
@@ -552,7 +548,7 @@ function MarketWatchDialog({
           <label className="field-label">Watch name<input autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Used RTX 4070 market" /></label>
           <label className="field-label">Search phrase<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="e.g. RTX 4070" /></label>
           <div className="field-row"><label className="field-label">Included terms<input value={terms} onChange={(event) => setTerms(event.target.value)} placeholder="e.g. 12gb, founders edition" /></label><label className="field-label">Excluded terms<input value={excluded} onChange={(event) => setExcluded(event.target.value)} placeholder="e.g. broken, parts" /></label></div>
-          <label className="field-label">Condition<select value={condition} onChange={(event) => setCondition(event.target.value)}><option>Any</option><option>New</option><option>Used</option><option>Like new</option><option>Very good</option><option>Good</option></select></label>
+          <label className="field-label">Condition<select value={condition} onChange={(event) => setCondition(event.target.value)}>{CONDITION_OPTIONS.map((option) => <option key={option}>{option}</option>)}</select></label>
           <div className="field-row"><label className="field-label">Minimum price <span className="field-hint-inline">PLN · optional</span><input type="number" min="0" step="1" value={minPrice} onChange={(event) => setMinPrice(event.target.value)} placeholder="No minimum" /></label><label className="field-label">Maximum price <span className="field-hint-inline">PLN · optional</span><input type="number" min="1" step="1" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)} placeholder="No maximum" /></label></div>
           <div className="field-row"><label className="field-label">Snapshot interval <span className="field-hint-inline">6–168 hours</span><input type="number" min="6" max="168" value={interval} onChange={(event) => setIntervalValue(event.target.value)} /></label><div className="field-label"><span>Sources</span><div className="source-options">{(["OLX", "Allegro Lokalnie", "Vinted"] as Marketplace[]).map((source) => <button type="button" key={source} aria-pressed={sources.includes(source)} className={`source-option ${sources.includes(source) ? "source-option--selected" : ""}`} onClick={() => toggleSource(source)}><i style={{ background: marketplaceColors[source] }} />{source}{sources.includes(source) ? <Check size={15} /> : null}</button>)}</div></div></div>
           {sources.includes("OLX") ? <OlxCategoryPicker query={query} value={olxCategory} onChange={setOlxCategory} /> : null}

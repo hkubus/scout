@@ -1056,6 +1056,9 @@ export interface NotificationRecord {
   reason: string;
   observedAt: string;
   status: string;
+  listingKey?: string | null;
+  watchId?: string | null;
+  url?: string | null;
 }
 
 export interface SettingsData {

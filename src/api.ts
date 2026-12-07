@@ -1,4 +1,4 @@
-import type { AnalyticsData, ConnectorRun, DashboardData, ListingAction, ListingDetail, ListingDecision, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketWatch, MarketWatchInput, MarketWatchTrend, Marketplace, MarketplaceSessionCheck, FeePresets, Flip, FlipImport, FlipListing, FlipOpportunity, FlipPhoto, ListingChannel, ListingCondition, ConnectedApp, FlipsData, NotificationPriority, NotificationRecord, OlxCategoryOption, PriceHistoryPoint, ResaleListingDraft, SearchFilters, SettingsData, VariantSuggestions, VerificationComparison, Watch, WatchAnalytics, Connector } from './types';
+import type { AnalyticsData, Comparables, ConnectorRun, DashboardData, ListingAction, ListingDetail, ListingDecision, ListingLiveCheck, ListingNegotiation, LogEntry, ManualSearchResponse, MarketListingSnapshot, MarketResearchData, MarketWatch, MarketWatchInput, MarketWatchTrend, Marketplace, MarketplaceSessionCheck, FeePresets, Flip, FlipImport, FlipListing, FlipOpportunity, FlipPhoto, ListingChannel, ListingCondition, ConnectedApp, FlipsData, NotificationPriority, NotificationRecord, OlxCategoryOption, PriceHistoryPoint, ResaleListingDraft, SearchFilters, SettingsData, VariantSuggestions, VerificationComparison, Watch, WatchAnalytics, Connector } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -161,15 +161,22 @@ export const TOP_DEALS = 20;
  * first, discount, newest), plus 5 spare rows so one hidden or passed on
  * Overview is backfilled at once. `total` counts every match.
  */
-export const topDealsQuery = (marketplace?: Marketplace) => ({
-  sort: 'deal',
-  minStrength: 3,
-  visibility: 'visible',
-  aiFiltered: 'exclude',
-  excludePassed: true,
-  pageSize: TOP_DEALS + 5,
-  ...(marketplace ? { marketplace } : {}),
-} as const);
+export const topDealsQuery = (
+  input: Marketplace | { marketplace?: Marketplace; watchId?: string; untriagedOnly?: boolean } = {},
+) => {
+  const options = typeof input === 'string' ? { marketplace: input } : input;
+  return {
+    sort: 'deal',
+    minStrength: 3,
+    visibility: 'visible',
+    aiFiltered: 'exclude',
+    excludePassed: true,
+    pageSize: TOP_DEALS + 5,
+    ...(options.marketplace ? { marketplace: options.marketplace } : {}),
+    ...(options.watchId ? { watchId: options.watchId } : {}),
+    ...(options.untriagedOnly ? { decision: 'none' as const } : {}),
+  } as const;
+};
 
 const json = (method: string, body?: unknown): RequestInit => body === undefined
   ? { method }
@@ -187,13 +194,14 @@ export const api = {
   /** The web app's form: no feed rows (Overview pages its Top deals through `listings(topDealsQuery())`). */
   dashboard: (signal?: AbortSignal) => request<DashboardData>('/api/dashboard?listings=none', { signal }),
   connectors: (signal?: AbortSignal) => request<{ connectors: Connector[] }>('/api/connectors', { signal }),
-  listings: (options: { page?: number; pageSize?: number; marketplace?: Marketplace; q?: string; watchId?: string; sort?: 'newest' | 'strongest' | 'price' | 'deal'; decision?: ListingDecision | 'none'; visibility?: 'visible' | 'hidden' | 'all'; minStrength?: number; aiFiltered?: 'exclude' | 'include' | 'only'; excludePassed?: boolean } = {}, signal?: AbortSignal) => {
+  listings: (options: { page?: number; pageSize?: number; marketplace?: Marketplace; q?: string; watchId?: string; variantKey?: string; sort?: 'newest' | 'strongest' | 'price' | 'deal'; decision?: ListingDecision | 'none'; visibility?: 'visible' | 'hidden' | 'all'; minStrength?: number; aiFiltered?: 'exclude' | 'include' | 'only'; excludePassed?: boolean } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (options.page !== undefined) params.set('page', String(options.page));
     if (options.pageSize !== undefined) params.set('pageSize', String(options.pageSize));
     if (options.marketplace) params.set('marketplace', options.marketplace);
     if (options.q) params.set('q', options.q);
     if (options.watchId) params.set('watchId', options.watchId);
+    if (options.variantKey) params.set('variantKey', options.variantKey);
     if (options.sort) params.set('sort', options.sort);
     if (options.decision) params.set('decision', options.decision);
     if (options.visibility) params.set('visibility', options.visibility);
@@ -215,6 +223,7 @@ export const api = {
   updateWatch: (id: string, patch: Partial<Pick<Watch, 'name' | 'query' | 'terms' | 'excluded' | 'sources' | 'condition' | 'interval' | 'sourceIntervals' | 'exactUrls' | 'sensitivity' | 'shippingOnly' | 'aiRelevance' | 'typoVariants' | 'variantGroups' | 'variantGroupsAuto' | 'referenceMarketWatchId' | 'minPrice' | 'maxPrice' | 'olxCategory' | 'sellerType' | 'ignorePromoted' | 'targetPrice' | 'minSaving' | 'verificationChecks' | 'enabled'>> & { archived?: boolean }) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('PATCH', patch)),
   suggestVariantGroups: (id: string) => request<VariantSuggestions>(`/api/watches/${encodeURIComponent(id)}/variant-suggestions`, json('POST', {})),
   flips: (signal?: AbortSignal) => request<FlipsData>('/api/flips', { signal }),
+  flipByListing: (key: string, signal?: AbortSignal) => request<{ flip: Flip | null }>(`/api/flips/by-listing?key=${encodeURIComponent(key)}`, { signal }),
   feePresets: async (signal?: AbortSignal): Promise<{ feePresets: FeePresets }> => {
     const now = Date.now();
     if (feePresetsCache && now < feePresetsCache.expiresAt) return { feePresets: feePresetsCache.value };
@@ -283,6 +292,23 @@ export const api = {
   marketSnapshotImageUrl: (imageId: number) => `/api/market-snapshot-images/${imageId}`,
   deleteWatch: (id: string) => request<{ ok: true }>(`/api/watches/${encodeURIComponent(id)}`, json('DELETE')),
   listingDetail: (key: string, watchId?: string | null) => request<ListingDetail>(`/api/listing-detail?key=${encodeURIComponent(key)}${watchId ? `&watchId=${encodeURIComponent(watchId)}` : ''}`),
+  listingComparables: (key: string, options: { watchId?: string | null; limit?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ key });
+    if (options.watchId) params.set('watchId', options.watchId);
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    return request<Comparables>(`/api/listing-comparables?${params}`, { signal });
+  },
+  listingSignals: (key: string, watchId?: string | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ key });
+    if (watchId) params.set('watchId', watchId);
+    return request<{ negotiation: ListingNegotiation }>(`/api/listing-signals?${params}`, { signal });
+  },
+  listingLiveCheck: (key: string, options: { watchId?: string | null; sellerListings?: boolean } = {}) =>
+    request<{ liveCheck: ListingLiveCheck | null; negotiation: ListingNegotiation }>(
+      '/api/listing-live-check',
+      json('POST', { key, ...(options.watchId ? { watchId: options.watchId } : {}), ...(options.sellerListings ? { sellerListings: true } : {}) }),
+      45_000,
+    ),
   externalPrice: async (p: { key?: string; q?: string; price?: number }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (p.key) params.set('key', p.key);

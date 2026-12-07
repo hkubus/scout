@@ -137,6 +137,46 @@ test('GET /api/listings takes excludeFlags over stored flags, after the startup 
     assert.equal((await putPresets({ ...sellerOnly, OLX: { percent: 8, fixed: 0 } })).body.feePresets?.OLX?.buyMax, null);
     assert.equal((await putPresets({ ...sellerOnly, OLX: { percent: 8, fixed: 0, buyMax: 5000 } })).status, 400);
     assert.equal((await putPresets({ ...sellerOnly, Vinted: { percent: 0, fixed: 0, buyPercent: 90 } })).status, 400);
+
+    // Drawer REST routes: comparables, seller/negotiation signals, live check validation, and flip lookup by listingKey.
+    const authHeaders = { authorization: `Bearer ${token}` };
+    const comps = await fetch(`${scout.origin}/api/listing-comparables?key=${encodeURIComponent('OLX:clean')}`, { headers: authHeaders });
+    assert.equal(comps.status, 200);
+    const compsBody = await comps.json() as { listing: { key: string }; watch: { id: string } | null; comparables: unknown[] };
+    assert.equal(compsBody.listing.key, 'OLX:clean');
+    assert.equal(compsBody.watch?.id, 'route-watch');
+    assert.equal((await fetch(`${scout.origin}/api/listing-comparables?key=OLX:clean`)).status, 401);
+
+    const signals = await fetch(`${scout.origin}/api/listing-signals?key=${encodeURIComponent('OLX:clean')}`, { headers: authHeaders });
+    assert.equal(signals.status, 200);
+    const signalsBody = await signals.json() as { negotiation: { daysListed: number | null; priceDrops: { count: number } } };
+    assert.equal(signalsBody.negotiation.priceDrops.count, 0);
+    assert.equal((await fetch(`${scout.origin}/api/listing-signals?key=x`, { headers: authHeaders })).status, 400);
+
+    // POST /api/listing-live-check validates body and requires auth.
+    assert.equal((await fetch(`${scout.origin}/api/listing-live-check`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: 'OLX:clean' }) })).status, 401);
+    assert.equal((await fetch(`${scout.origin}/api/listing-live-check`, { method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' }, body: JSON.stringify({ key: 'x' }) })).status, 400);
+
+    // GET /api/flips/by-listing returns null before creation, then the flip, and duplicate listingKey returns 409.
+    const beforeFlip = await fetch(`${scout.origin}/api/flips/by-listing?key=${encodeURIComponent('OLX:clean')}`, { headers: authHeaders });
+    assert.deepEqual([beforeFlip.status, await beforeFlip.json()], [200, { flip: null }]);
+    const createFlip = await fetch(`${scout.origin}/api/flips`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'iPhone 13 128GB', listingKey: 'OLX:clean', watchId: 'route-watch', buyChannel: 'OLX', boughtOn: '2026-12-07', buyPrice: 920 }),
+    });
+    assert.equal(createFlip.status, 201);
+    const createdFlip = (await createFlip.json() as { flip: { id: number; buyPrice: number } }).flip;
+    assert.equal(createdFlip.buyPrice, 920);
+    const afterFlip = await fetch(`${scout.origin}/api/flips/by-listing?key=${encodeURIComponent('OLX:clean')}`, { headers: authHeaders });
+    assert.equal(afterFlip.status, 200);
+    assert.equal((await afterFlip.json() as { flip: { id: number } | null }).flip?.id, createdFlip.id);
+    const dupFlip = await fetch(`${scout.origin}/api/flips`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'iPhone 13 128GB', listingKey: 'OLX:clean', buyChannel: 'OLX', boughtOn: '2026-12-07', buyPrice: 900 }),
+    });
+    assert.equal(dupFlip.status, 409);
   } finally {
     await scout.stop();
   }

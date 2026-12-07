@@ -7100,7 +7100,33 @@ export class ScoutService {
       const below = embed?.fields?.find((field: any) => field.name === 'Below typical')?.value;
       const target = embed?.fields?.find((field: any) => field.name === 'Target price')?.value;
       const digest = payload._scoutDigest as { channel?: string; count?: number } | undefined;
-      return { id: Number(row.id), title: embed?.title ?? payload.title ?? (payload.test ? `${payload.channel === 'ntfy' ? 'ntfy' : 'Discord'} test notification` : row.listing_key), reason: digest ? `${digest.count ?? 0} deals · ${digest.channel ?? 'daily digest'}` : target ? `Target price hit (${target})` : below ? `${below} below typical` : payload.test ? `${payload.channel === 'ntfy' ? 'ntfy' : 'Webhook'} connectivity test` : 'Deal alert', observedAt: row.sent_at ?? row.created_at, status: row.status };
+      const scoutMeta = payload._scout as { watchId?: string; listing?: { marketplace?: string; listingId?: string; url?: string } } | undefined;
+      const rawKey = typeof row.listing_key === 'string' ? row.listing_key : '';
+      const listingKey = payload.test || digest
+        ? null
+        : scoutMeta?.listing?.marketplace && scoutMeta?.listing?.listingId
+          ? `${scoutMeta.listing.marketplace}:${scoutMeta.listing.listingId}`
+          : /^(?:OLX|Allegro Lokalnie|Vinted):.+/.test(rawKey)
+            ? rawKey
+            : null;
+      const url = payload.test || digest
+        ? null
+        : (typeof embed?.url === 'string' && embed.url)
+          || (typeof scoutMeta?.listing?.url === 'string' && scoutMeta.listing.url)
+          || null;
+      const watchId = payload.test || digest
+        ? null
+        : (typeof scoutMeta?.watchId === 'string' && scoutMeta.watchId && scoutMeta.watchId !== '__legacy__' ? scoutMeta.watchId : null);
+      return {
+        id: Number(row.id),
+        title: embed?.title ?? payload.title ?? (payload.test ? `${payload.channel === 'ntfy' ? 'ntfy' : 'Discord'} test notification` : row.listing_key),
+        reason: digest ? `${digest.count ?? 0} deals · ${digest.channel ?? 'daily digest'}` : target ? `Target price hit (${target})` : below ? `${below} below typical` : payload.test ? `${payload.channel === 'ntfy' ? 'ntfy' : 'Webhook'} connectivity test` : 'Deal alert',
+        observedAt: row.sent_at ?? row.created_at,
+        status: row.status,
+        listingKey,
+        watchId,
+        url,
+      };
     }), pagination: { page, pageSize, total, hasNext: page * pageSize < total } };
   }
 

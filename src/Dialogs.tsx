@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ExternalLink,
   LoaderCircle,
   Plus,
   Send,
@@ -13,6 +14,7 @@ import {
 import { api } from "./api";
 import { marketplaceColors } from "./data";
 import { OlxCategoryPicker } from "./OlxCategoryPicker";
+import { CONDITION_OPTIONS } from "./ui";
 import { VerificationChecksEditor, cleanVerificationChecks } from "./VerificationChecksEditor";
 import type { WatchPreset } from "./presets";
 import type { Marketplace, MarketWatch, NotificationRecord, OlxCategory, SellerType, VariantGroup, VerificationCheck, Watch } from "./types";
@@ -77,7 +79,7 @@ export function WatchDialog({
   const [referenceOptions, setReferenceOptions] = useState<Array<{ id: string; name: string }>>([]);
   // Editing a watch that already uses advanced settings opens them.
   const [moreOpen, setMoreOpen] = useState(() => Boolean(initialWatch && (
-    initialWatch.condition !== "Any" || initialWatch.sellerType || initialWatch.olxCategory || initialWatch.ignorePromoted
+    initialWatch.condition !== "Any" || initialWatch.sellerType || initialWatch.ignorePromoted
     || initialWatch.typoVariants || initialWatch.variantGroups.length || initialWatch.referenceMarketWatchId
     || initialWatch.exactUrls.length || initialWatch.sensitivity !== 1 || Object.keys(initialWatch.sourceIntervals ?? {}).length
     || initialWatch.verificationChecks?.length
@@ -239,7 +241,15 @@ export function WatchDialog({
     }
   };
   const cleanVariantGroups = variantGroups
-    .map((group) => ({ ...group, label: group.label.trim(), terms: group.terms.trim() }))
+    .map((group) => {
+      const exclude = group.exclude?.trim() ?? "";
+      return {
+        id: group.id,
+        label: group.label.trim(),
+        terms: group.terms.trim(),
+        ...(exclude ? { exclude } : {}),
+      };
+    })
     .filter((group) => group.label && group.terms);
   return (
     <div
@@ -342,6 +352,9 @@ export function WatchDialog({
               />
             </label>
           </div>
+          {sources.includes("OLX") ? (
+            <OlxCategoryPicker query={query} value={olxCategory} onChange={setOlxCategory} />
+          ) : null}
           <label className="check-option check-option--inline" title="Only learn from and alert on listings with confirmed shipping">
             <input type="checkbox" checked={shippingOnly} onChange={(event) => setShippingOnly(event.target.checked)} />
             <strong>Require shipping</strong>
@@ -359,11 +372,7 @@ export function WatchDialog({
                   value={condition}
                   onChange={(event) => setCondition(event.target.value)}
                 >
-                  <option>Any</option>
-                  <option>New</option>
-                  <option>Like new</option>
-                  <option>Very good</option>
-                  <option>Good</option>
+                  {CONDITION_OPTIONS.map((option) => <option key={option}>{option}</option>)}
                 </select>
               </label>
               <label className="field-label" title="OLX and Vinted only">
@@ -378,9 +387,6 @@ export function WatchDialog({
                 </select>
               </label>
             </div>
-            {sources.includes("OLX") ? (
-              <OlxCategoryPicker query={query} value={olxCategory} onChange={setOlxCategory} />
-            ) : null}
             <div className="field-row">
               <label className="field-label">
                 Check every (min)
@@ -456,16 +462,24 @@ export function WatchDialog({
               <span title="Each variant learns its own typical price and alerts separately. The most specific match wins; unmatched listings share an “Other” typical.">Model variants</span>
               <div className="variant-editor">
                 {variantGroups.map((group, index) => (
-                  <div className="variant-row" key={group.id}>
+                  <div className="variant-row variant-row--with-exclude" key={group.id}>
                     <input
                       value={group.label}
                       onChange={(event) => updateVariant(index, { label: event.target.value })}
                       placeholder="Label, e.g. 1660 Super"
+                      aria-label={`Variant ${index + 1} label`}
                     />
                     <input
                       value={group.terms}
                       onChange={(event) => updateVariant(index, { terms: event.target.value })}
                       placeholder="Match terms, e.g. 1660 super"
+                      aria-label={`Variant ${index + 1} match terms`}
+                    />
+                    <input
+                      value={group.exclude ?? ""}
+                      onChange={(event) => updateVariant(index, { exclude: event.target.value })}
+                      placeholder="Exclude (optional), e.g. ti"
+                      aria-label={`Variant ${index + 1} excluded terms`}
                     />
                     <button
                       type="button"
@@ -553,7 +567,13 @@ export function WatchDialog({
   );
 }
 
-export function HistoryDialog({ onClose }: { onClose: () => void }) {
+export function HistoryDialog({
+  onClose,
+  onOpenListing,
+}: {
+  onClose: () => void;
+  onOpenListing?: (record: NotificationRecord) => void;
+}) {
   const [rows, setRows] = useState<NotificationRecord[]>([]);
   const [pagination, setPagination] = useState<{ page: number; pageSize: number; total: number; hasNext: boolean } | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -620,17 +640,44 @@ export function HistoryDialog({ onClose }: { onClose: () => void }) {
           ) : rows.length ? (
             <>
             {rows.map((row) => (
-              <div className="history-row" key={row.id}>
+              <div className={`history-row${row.listingKey && onOpenListing ? " history-row--clickable" : ""}`} key={row.id}>
                 <div className="history-icon">
                   <Send size={15} />
                 </div>
-                <div>
-                  <strong>{row.title}</strong>
-                  <span>
-                    {row.reason} ·{" "}
-                    {new Date(row.observedAt).toLocaleString("pl-PL")}
-                  </span>
-                </div>
+                {row.listingKey && onOpenListing ? (
+                  <button
+                    type="button"
+                    className="history-row-button"
+                    onClick={() => onOpenListing(row)}
+                    title="Open listing details"
+                  >
+                    <strong>{row.title}</strong>
+                    <span>
+                      {row.reason} ·{" "}
+                      {new Date(row.observedAt).toLocaleString("pl-PL")}
+                    </span>
+                  </button>
+                ) : (
+                  <div>
+                    <strong>{row.title}</strong>
+                    <span>
+                      {row.reason} ·{" "}
+                      {new Date(row.observedAt).toLocaleString("pl-PL")}
+                    </span>
+                  </div>
+                )}
+                {row.url ? (
+                  <a
+                    href={row.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="icon-button history-external"
+                    aria-label={`Open ${row.title} on marketplace`}
+                    title="Open on marketplace"
+                  >
+                    <ExternalLink size={15} />
+                  </a>
+                ) : null}
                 <em className={`history-status history-status--${row.status}`}>
                   {row.status === "delivered" ? (
                     <CheckCircle2 size={15} />

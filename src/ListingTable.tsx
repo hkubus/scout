@@ -1,10 +1,17 @@
-import { memo, type ReactNode } from "react";
-import { ExternalLink, Eye, EyeOff, RefreshCw, Search } from "lucide-react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { Bell, Check, ExternalLink, Eye, EyeOff, RefreshCw, Search, X } from "lucide-react";
 import { marketplaceColors } from "./data";
 import { listingRowKey, sameListingFields } from "./listingRows";
 import { crossPostChip } from "./listingSignals";
-import type { Listing } from "./types";
+import type { Listing, ListingDecision } from "./types";
 import { dealTierLabel, decisionLabels, discountDisplay, formatPln, listingAgeLabel, ListingThumbnail } from "./ui";
+
+const isEditableTarget = (target: EventTarget | null) => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+};
 
 // Memoized: App re-renders (toasts, connection, busy watches) and refetches
 // that change only some rows should not reconcile every row.
@@ -14,6 +21,9 @@ export default memo(function ListingTable({
   empty,
   onSelect,
   onToggleHidden,
+  onDecide,
+  keyboardTriage = false,
+  keyboardPaused = false,
 }: {
   listings: Listing[];
   isLoading?: boolean;
@@ -21,7 +31,94 @@ export default memo(function ListingTable({
   empty?: ReactNode;
   onSelect?: (listing: Listing) => void;
   onToggleHidden?: (listing: Listing) => void;
+  onDecide?: (listing: Listing, decision: ListingDecision | null) => void;
+  /** Enables j/k/arrows + b/m/p/h/o/Enter triage shortcuts on the visible rows. */
+  keyboardTriage?: boolean;
+  /** Pauses table shortcuts while a modal or detail drawer owns the keyboard. */
+  keyboardPaused?: boolean;
 }) {
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const focusedIndexRef = useRef(-1);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  // Keep the highlighted row valid when a triaged/hidden row leaves the list.
+  const resolvedIndex = (() => {
+    if (!focusedKey || !listings.length) return -1;
+    const exact = listings.findIndex((item) => listingRowKey(item) === focusedKey);
+    if (exact >= 0) return exact;
+    if (focusedIndexRef.current >= 0) return Math.min(focusedIndexRef.current, listings.length - 1);
+    return -1;
+  })();
+  const activeKey = resolvedIndex >= 0 ? listingRowKey(listings[resolvedIndex]) : null;
+  focusedIndexRef.current = resolvedIndex;
+
+  useEffect(() => {
+    if (focusedKey && activeKey && focusedKey !== activeKey) {
+      setFocusedKey(activeKey);
+    } else if (focusedKey && !activeKey) {
+      setFocusedKey(null);
+    }
+  }, [activeKey, focusedKey]);
+
+  useEffect(() => {
+    if (!activeKey || !wrapRef.current) return;
+    const row = wrapRef.current.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(activeKey)}"]`);
+    row?.scrollIntoView({ block: "nearest" });
+  }, [activeKey]);
+
+  useEffect(() => {
+    if (!keyboardTriage || keyboardPaused || !listings.length) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableTarget(event.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const key = event.key;
+      const lower = key.toLowerCase();
+      if (lower === "j" || key === "ArrowDown") {
+        event.preventDefault();
+        const nextIndex = resolvedIndex < 0 ? 0 : Math.min(listings.length - 1, resolvedIndex + 1);
+        focusedIndexRef.current = nextIndex;
+        setFocusedKey(listingRowKey(listings[nextIndex]));
+        return;
+      }
+      if (lower === "k" || key === "ArrowUp") {
+        event.preventDefault();
+        const nextIndex = resolvedIndex < 0 ? listings.length - 1 : Math.max(0, resolvedIndex - 1);
+        focusedIndexRef.current = nextIndex;
+        setFocusedKey(listingRowKey(listings[nextIndex]));
+        return;
+      }
+      if (resolvedIndex < 0) return;
+      const current = listings[resolvedIndex];
+      if (!current) return;
+      if (key === "Enter" && !(event.target instanceof HTMLButtonElement || event.target instanceof HTMLAnchorElement)) {
+        if (onSelect) {
+          event.preventDefault();
+          onSelect(current);
+        }
+        return;
+      }
+      if (lower === "b" && onDecide) {
+        event.preventDefault();
+        onDecide(current, current.decision === "buy" ? null : "buy");
+      } else if (lower === "m" && onDecide) {
+        event.preventDefault();
+        onDecide(current, current.decision === "watch" ? null : "watch");
+      } else if (lower === "p" && onDecide) {
+        event.preventDefault();
+        onDecide(current, current.decision === "pass" ? null : "pass");
+      } else if (lower === "h" && onToggleHidden) {
+        event.preventDefault();
+        onToggleHidden(current);
+      } else if (lower === "o" && current.url) {
+        event.preventDefault();
+        window.open(current.url, "_blank", "noopener,noreferrer");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [keyboardPaused, keyboardTriage, listings, onDecide, onSelect, onToggleHidden, resolvedIndex]);
+
   if (isLoading) {
     return (
       <div className="table-loading">
@@ -40,7 +137,7 @@ export default memo(function ListingTable({
     );
   }
   return (
-    <div className="listing-table-wrap" role="table" aria-label="Saved marketplace listings">
+    <div className="listing-table-wrap" role="table" aria-label="Saved marketplace listings" ref={wrapRef}>
       <div className="listing-table listing-table--head" role="row">
         <span role="columnheader">Item</span>
         <span role="columnheader">Marketplace</span>
@@ -51,25 +148,53 @@ export default memo(function ListingTable({
         <span role="columnheader">Age</span>
         <span role="columnheader" aria-label="Actions" />
       </div>
-      {listings.map((listing) => (
-        <ListingRow key={listingRowKey(listing)} listing={listing} onSelect={onSelect} onToggleHidden={onToggleHidden} />
-      ))}
+      {listings.map((listing) => {
+        const key = listingRowKey(listing);
+        return (
+          <ListingRow
+            key={key}
+            rowKey={key}
+            listing={listing}
+            focused={activeKey === key}
+            onSelect={onSelect}
+            onToggleHidden={onToggleHidden}
+            onDecide={onDecide}
+          />
+        );
+      })}
     </div>
   );
 });
 
-type ListingRowProps = { listing: Listing; onSelect?: (listing: Listing) => void; onToggleHidden?: (listing: Listing) => void };
+type ListingRowProps = {
+  rowKey: string;
+  listing: Listing;
+  focused: boolean;
+  onSelect?: (listing: Listing) => void;
+  onToggleHidden?: (listing: Listing) => void;
+  onDecide?: (listing: Listing, decision: ListingDecision | null) => void;
+};
+
+const TRIAGE_OPTIONS: ReadonlyArray<{ value: ListingDecision; label: string; shortcut: string; Icon: typeof Check }> = [
+  { value: "pass", label: "Pass", shortcut: "P", Icon: X },
+  { value: "watch", label: "Maybe", shortcut: "M", Icon: Bell },
+  { value: "buy", label: "Buy", shortcut: "B", Icon: Check },
+];
 
 // A refetch replaces every row object; rows whose fields are unchanged skip
 // (their handlers then receive an equal-content object, which is harmless).
-const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden }: ListingRowProps) {
+const ListingRow = memo(function ListingRow({ rowKey, listing, focused, onSelect, onToggleHidden, onDecide }: ListingRowProps) {
   const aiFiltered = Boolean(listing.aiFiltered);
   const hidden = Boolean(listing.hidden);
   const discount = discountDisplay(listing);
   const age = listingAgeLabel(listing);
   const decisionClass = listing.decision ? ` listing-row--decision-${listing.decision}` : "";
   return (
-    <div className={`listing-table listing-row${aiFiltered ? " listing-row--ai-filtered" : ""}${hidden ? " listing-row--hidden" : ""}${decisionClass}`} role="row">
+    <div
+      data-row-key={rowKey}
+      className={`listing-table listing-row${aiFiltered ? " listing-row--ai-filtered" : ""}${hidden ? " listing-row--hidden" : ""}${focused ? " listing-row--focused" : ""}${decisionClass}`}
+      role="row"
+    >
       <button
         type="button"
         className="listing-item listing-item--button"
@@ -90,7 +215,14 @@ const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden 
         <i style={{ background: marketplaceColors[listing.marketplace] }} />
         {listing.marketplace}
       </div>
-      <strong className="price-cell" role="cell">{formatPln(listing.price)}</strong>
+      <div className="price-cell listing-price-cell" role="cell">
+        <strong>{formatPln(listing.price)}</strong>
+        {listing.priceNegotiable === true ? (
+          <span className="negotiability-state negotiability-state--yes" title="Seller marked this price as negotiable">
+            Negotiable
+          </span>
+        ) : null}
+      </div>
       <span className="typical-cell" role="cell">
         {listing.typical === null ? "Learning" : formatPln(listing.typical)}
         {listing.typicalSource === "reference-band" ? <sup title="From the watch's research series while its own typical is learning">*</sup> : null}
@@ -101,13 +233,33 @@ const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden 
       <NetCell listing={listing} />
       <span className={`age-cell${age.old ? " age-cell--old" : ""}`} role="cell" title={age.detail}>{age.label}</span>
       <div className="row-actions" role="cell">
+        {onDecide ? (
+          <div className="row-triage" role="group" aria-label={`Triage ${listing.title}`}>
+            {TRIAGE_OPTIONS.map(({ value, label, shortcut, Icon }) => {
+              const active = listing.decision === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  className={`row-triage-btn row-triage-btn--${value}${active ? " row-triage-btn--active" : ""}`}
+                  aria-pressed={active}
+                  title={`${label} (${shortcut})${active ? " — click to clear" : ""}`}
+                  onClick={() => onDecide(listing, active ? null : value)}
+                >
+                  <Icon size={12} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         {onToggleHidden ? (
           <button
             type="button"
             className="icon-button row-action row-action--hide"
             onClick={() => onToggleHidden(listing)}
             aria-label={hidden ? `Unhide ${listing.title}` : `Hide ${listing.title}`}
-            title={hidden ? "Unhide listing" : "Hide listing from the overview and alerts"}
+            title={hidden ? "Unhide listing (H)" : "Hide listing from the overview and alerts (H)"}
           >
             {hidden ? <Eye size={17} /> : <EyeOff size={17} />}
           </button>
@@ -118,6 +270,7 @@ const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden 
           rel="noopener noreferrer"
           className="external-link"
           aria-label={`Open ${listing.title}`}
+          title="Open listing (O)"
         >
           <ExternalLink size={17} />
         </a>
@@ -125,8 +278,10 @@ const ListingRow = memo(function ListingRow({ listing, onSelect, onToggleHidden 
     </div>
   );
 }, (previous: ListingRowProps, next: ListingRowProps) =>
-  previous.onSelect === next.onSelect
+  previous.focused === next.focused
+  && previous.onSelect === next.onSelect
   && previous.onToggleHidden === next.onToggleHidden
+  && previous.onDecide === next.onDecide
   && sameListingFields(previous.listing, next.listing));
 
 /** Estimated net at the resale basis; an estimate, so it stays muted when unknown. */

@@ -1,9 +1,12 @@
-import { useState, type ReactNode } from "react";
-import { ChevronDown, Tag } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, LoaderCircle, MoreHorizontal, Tag } from "lucide-react";
 import { formatAge } from "./listingSignals";
 import type { Listing, ListingDecision } from "./types";
 
 /** Shared building blocks for the listing pages, drawer and dialogs. */
+
+/** Unified condition options across Search, WatchDialog, and Research Watch. */
+export const CONDITION_OPTIONS = ["Any", "New", "Used", "Like new", "Very good", "Good"] as const;
 
 export const formatPln = (value: number | null) =>
   value === null ? "Learning" : `${value.toLocaleString("pl-PL")} zł`;
@@ -52,6 +55,106 @@ export function ListingThumbnail({ listing }: { listing: Pick<Listing, "image"> 
   ) : (
     <div className="listing-thumb-placeholder">
       <Tag size={20} />
+    </div>
+  );
+}
+
+export type ActionMenuItem = {
+  label: string;
+  icon?: ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+};
+
+/** Accessible overflow menu with outside-click and Escape dismissal. */
+export function ActionMenu({
+  label,
+  items,
+  disabled = false,
+  busy = false,
+  iconSize = 17,
+}: {
+  label: string;
+  items: ActionMenuItem[];
+  disabled?: boolean;
+  busy?: boolean;
+  iconSize?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const menuItems = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? []);
+        if (!menuItems.length) return;
+        event.preventDefault();
+        const current = menuItems.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "ArrowDown"
+          ? (current < 0 || current >= menuItems.length - 1 ? 0 : current + 1)
+          : (current <= 0 ? menuItems.length - 1 : current - 1);
+        menuItems[next]?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  return (
+    <div className="menu-anchor" ref={anchorRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="icon-button"
+        title="More actions"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled || busy}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {busy ? <LoaderCircle size={iconSize} className="spin" /> : <MoreHorizontal size={iconSize} />}
+      </button>
+      {open ? (
+        <div className="action-menu" role="menu" ref={menuRef}>
+          {items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              role="menuitem"
+              className={item.danger ? "danger-action" : undefined}
+              disabled={item.disabled}
+              onClick={() => {
+                setOpen(false);
+                item.onSelect();
+              }}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -48,6 +48,12 @@ export default function AnalyticsPage({
   const [error, setError] = useState<string | null>(null);
   const loadSequence = useRef(0);
   const loadController = useRef<AbortController | null>(null);
+  const trendSectionRef = useRef<HTMLElement>(null);
+
+  const selectLeaderboardWatch = useCallback((id: string) => {
+    setWatchId(id);
+    trendSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, []);
 
   const load = useCallback(async (showLoader = false) => {
     loadController.current?.abort();
@@ -145,14 +151,14 @@ export default function AnalyticsPage({
             <div className="analytics-stat"><span>Median move</span><strong className={trendChange === null || watchId === "All" ? "" : trendChange < 0 ? "analytics-value--positive" : trendChange > 0 ? "analytics-value--negative" : ""}>{watchId === "All" ? "—" : formatPercent(trendChange)}</strong><small>{watchId === "All" ? "pick a watch" : "first vs latest day"}</small></div>
           </div>
 
-          <section className="analytics-section">
+          <section className="analytics-section" ref={trendSectionRef}>
             <div className="analytics-section-heading">
               <h3>Median asking price</h3>
               <span>{watchId === "All" ? "" : "Middle 50% shaded"}</span>
             </div>
             {watchId === "All" ? (
               // A median across unrelated products (a Kindle and a laptop) means nothing.
-              <div className="analytics-chart-card analytics-chart-empty analytics-chart-empty--short">Pick a watch above to see its price trend.</div>
+              <div className="analytics-chart-card analytics-chart-empty analytics-chart-empty--short">Pick a watch above or click a watch row below to see its price trend.</div>
             ) : (
               <div className="analytics-chart-card">
                 <AnalyticsTrendChart analytics={{ watchName: scopeLabel, points: data.trend }} />
@@ -183,15 +189,34 @@ export default function AnalyticsPage({
                   <tr><th>Watch</th><th>Listings</th><th>Strong deals</th><th>Median discount</th><th>Last seen</th></tr>
                 </thead>
                 <tbody>
-                  {data.watchLeaderboard.map((row) => (
-                    <tr key={row.watchId}>
-                      <td><span className="analytics-table-name">{row.watchName}</span></td>
-                      <td>{formatCount(row.listings)}</td>
-                      <td><strong>{formatCount(row.strongDeals)}</strong></td>
-                      <td>{formatPercent(row.medianDiscountPercent)}</td>
-                      <td>{row.lastSeenAt ? formatDate(dayMonth, row.lastSeenAt) : "—"}</td>
-                    </tr>
-                  ))}
+                  {data.watchLeaderboard.map((row) => {
+                    const selected = row.watchId === watchId;
+                    return (
+                      <tr
+                        key={row.watchId}
+                        className={`analytics-row--clickable${selected ? " analytics-row--active" : ""}`}
+                        onClick={() => selectLeaderboardWatch(row.watchId)}
+                      >
+                        <td>
+                          <button
+                            type="button"
+                            className="analytics-table-link"
+                            aria-pressed={selected}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              selectLeaderboardWatch(row.watchId);
+                            }}
+                          >
+                            <span className="analytics-table-name">{row.watchName}</span>
+                          </button>
+                        </td>
+                        <td>{formatCount(row.listings)}</td>
+                        <td><strong>{formatCount(row.strongDeals)}</strong></td>
+                        <td>{formatPercent(row.medianDiscountPercent)}</td>
+                        <td>{row.lastSeenAt ? formatDate(dayMonth, row.lastSeenAt) : "—"}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : <div className="analytics-inline-empty">No observed listings in this range yet.</div>}

@@ -1,19 +1,26 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   Bell,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   Eye,
   EyeOff,
   LoaderCircle,
   PackageCheck,
   Pencil,
+  Radio,
   Scale,
+  Store,
+  TrendingDown,
+  User,
   X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { watchPresetFromListing, type WatchPreset } from "./presets";
 import { PriceSparkline } from "./PriceSparkline";
 import MarketReferencePanel from "./MarketReferencePanel";
@@ -24,17 +31,27 @@ import { DEFAULT_FEE_PRESETS, FLIP_CHANNELS, buyCost, saleFee, type FeePresets, 
 import { dayMonth, formatDate } from "./format";
 import { decisionLabels, discountDisplay, formatPln, ListingThumbnail } from "./ui";
 import type {
+  Comparables,
   DuplicateListing,
   ExternalPriceFigure,
   Flip,
   Listing,
   ListingDecision,
   ListingDetail,
+  ListingLiveCheck,
+  ListingNegotiation,
   VerificationComparison,
 } from "./types";
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";
+
+const isEditableTarget = (target: EventTarget | null) => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+};
 
 /** The resale price the server's estimate assumes, else the typical; empty while neither is known. */
 const defaultResale = (listing: Pick<Listing, "typical" | "resaleBasis">) => {
@@ -46,14 +63,25 @@ export default function ListingDetailDrawer({
   listing,
   onClose,
   onUpdated,
+  onHiddenChange,
   onCreateWatch,
   onFlipAdded,
+  onOpenFlips,
+  position,
+  onPrev,
+  onNext,
 }: {
   listing: Listing;
   onClose: () => void;
   onUpdated: (listing: Listing) => void;
+  onHiddenChange?: (listing: Listing, nextHidden: boolean) => void;
   onCreateWatch?: (preset: WatchPreset) => void;
   onFlipAdded?: (flip: Flip) => void;
+  onOpenFlips?: (flip?: Flip | null) => void;
+  /** 1-based position inside the list that opened the drawer, for Prev/Next steppers. */
+  position?: { index: number; total: number } | null;
+  onPrev?: () => void;
+  onNext?: () => void;
 }) {
   const [detail, setDetail] = useState<ListingDetail>({
     listing,
@@ -74,6 +102,10 @@ export default function ListingDetailDrawer({
   // presets on the Flips page. Display-only, like the rest of the calculator.
   const [sellOn, setSellOn] = useState<FlipChannel>(listing.marketplace);
   const [feePresets, setFeePresets] = useState<FeePresets>(DEFAULT_FEE_PRESETS);
+  const [existingFlip, setExistingFlip] = useState<Flip | null>(null);
+  const [buyingOpen, setBuyingOpen] = useState(false);
+  const [buyPriceInput, setBuyPriceInput] = useState(String(listing.price));
+  const [buyCostsInput, setBuyCostsInput] = useState("");
   const [addingFlip, setAddingFlip] = useState(false);
   const [flipAdded, setFlipAdded] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -82,13 +114,43 @@ export default function ListingDetailDrawer({
   const [comparing, setComparing] = useState(false);
   const [editingEstimate, setEditingEstimate] = useState(false);
   const [storedListing, setStoredListing] = useState(false);
+  const [comparables, setComparables] = useState<Comparables | null>(null);
+  const [negotiation, setNegotiation] = useState<ListingNegotiation | null>(null);
+  const [liveCheck, setLiveCheck] = useState<ListingLiveCheck | null>(null);
+  const [checkingLive, setCheckingLive] = useState(false);
+  const [checkingSeller, setCheckingSeller] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const currentListing = detail.listing;
   const postedAge = listingAge(currentListing);
   const marketplaceListingKey = currentListing.marketplaceListingKey ?? currentListing.id;
+  const effectiveNegotiable = negotiation?.priceNegotiable ?? currentListing.priceNegotiable ?? null;
+
+  // Keep refs for synchronous note flushing on Escape / close / Prev / Next.
+  const stateRef = useRef({
+    key: marketplaceListingKey,
+    note,
+    savedNote: detail.action.note,
+    decision,
+    hidden,
+    saving,
+    listing: detail.listing,
+  });
+  stateRef.current = {
+    key: marketplaceListingKey,
+    note,
+    savedNote: detail.action.note,
+    decision,
+    hidden,
+    saving,
+    listing: detail.listing,
+  };
+  const closingRef = useRef(false);
+
   const toFiniteCost = (value: string) => {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : 0;
+    const parsed = Number(value.replace(",", "."));
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
   };
   // An empty shipping field means the buying-cost preset the server's estimate used.
   const basis = currentListing.resaleBasis ?? null;
@@ -110,8 +172,9 @@ export default function ListingDetailDrawer({
         : marketSuggested && marketSuggested.p25Price !== null && expectedResale === marketSuggested.p25Price
           ? "OLX PC-parts p25"
           : null;
-  const showDescriptionSafeguard = currentListing.dealStrength >= 4 || Boolean(detail.descriptionSnapshot);
+  const showDescriptionSafeguard = currentListing.dealStrength >= 4 || Boolean(detail.descriptionSnapshot) || Boolean(currentListing.aiDescriptionVerification);
   const verificationStatus = currentListing.aiDescriptionVerificationStatus;
+  const verificationNeedsAttention = verificationStatus === "reject" || verificationStatus === "unknown" || verificationStatus === "fallback";
   const discount = discountDisplay(currentListing);
 
   useEffect(() => {
@@ -120,7 +183,19 @@ export default function ListingDetailDrawer({
     return () => controller.abort();
   }, []);
 
+  const parsedBuyPrice = Number(buyPriceInput.replace(",", "."));
+  const validBuyPrice = buyPriceInput.trim() !== "" && Number.isFinite(parsedBuyPrice) && parsedBuyPrice >= 0;
+
+  const openBuyForm = () => {
+    setBuyPriceInput(String(currentListing.price));
+    const defaultCosts = toFiniteCost(shippingCost) + toFiniteCost(extraCost);
+    setBuyCostsInput(defaultCosts > 0 ? String(defaultCosts) : "");
+    setBuyingOpen(true);
+    setError(null);
+  };
+
   const addFlip = async () => {
+    if (!validBuyPrice || existingFlip || flipAdded) return;
     setAddingFlip(true);
     setError(null);
     try {
@@ -132,12 +207,27 @@ export default function ListingDetailDrawer({
         watchId: currentListing.watchId ?? null,
         buyChannel: currentListing.marketplace,
         boughtOn,
-        buyPrice: currentListing.price,
-        buyCosts: toFiniteCost(shippingCost) + toFiniteCost(extraCost),
+        buyPrice: parsedBuyPrice,
+        buyCosts: buyCostsInput.trim() === "" ? 0 : toFiniteCost(buyCostsInput),
       });
+      setExistingFlip(result.flip);
       setFlipAdded(true);
+      setBuyingOpen(false);
       onFlipAdded?.(result.flip);
     } catch (addError) {
+      if (addError instanceof ApiError && addError.status === 409) {
+        try {
+          const existing = await api.flipByListing(marketplaceListingKey);
+          if (existing.flip) {
+            setExistingFlip(existing.flip);
+            setFlipAdded(true);
+            setBuyingOpen(false);
+            return;
+          }
+        } catch {
+          // Fall through to error display.
+        }
+      }
       setError(errorMessage(addError));
     } finally {
       setAddingFlip(false);
@@ -146,6 +236,8 @@ export default function ListingDetailDrawer({
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    const key = listing.marketplaceListingKey ?? listing.id;
     const fallback: ListingDetail = {
       listing,
       history: [],
@@ -153,6 +245,7 @@ export default function ListingDetailDrawer({
       firstSeenAt: listing.observedAt,
       lastSeenAt: listing.observedAt,
     };
+    closingRef.current = false;
     setDetail(fallback);
     setDecision(listing.decision ?? null);
     setNote(listing.note ?? "");
@@ -160,14 +253,37 @@ export default function ListingDetailDrawer({
     setResalePrice(defaultResale(listing));
     setResaleTouched(false);
     setMarketRef(null);
+    setSellOn(listing.marketplace);
     setShippingCost("");
     setExtraCost("");
+    setEditingEstimate(false);
+    setExistingFlip(null);
+    setFlipAdded(false);
+    setBuyingOpen(false);
+    setBuyPriceInput(String(listing.price));
+    setBuyCostsInput("");
     setComparison(null);
+    setComparables(null);
+    setNegotiation(null);
+    setLiveCheck(null);
+    setLiveError(null);
+    setCheckingLive(false);
+    setCheckingSeller(false);
     setError(null);
     setLoading(true);
     setStoredListing(false);
+
+    // Lightweight check whether this listing is already tracked in Flips (never calls full api.flips()).
+    api.flipByListing(key, controller.signal)
+      .then((result) => {
+        if (!active) return;
+        setExistingFlip(result.flip);
+        setFlipAdded(Boolean(result.flip));
+      })
+      .catch(() => {});
+
     api
-      .listingDetail(listing.marketplaceListingKey ?? listing.id, listing.watchId)
+      .listingDetail(key, listing.watchId)
       .then((result) => {
         if (!active) return;
         setStoredListing(true);
@@ -175,14 +291,23 @@ export default function ListingDetailDrawer({
         setDecision(result.action.decision);
         setNote(result.action.note);
         setHidden(result.action.hidden);
+        setSellOn(result.listing.marketplace);
+        setBuyPriceInput(String(result.listing.price));
         if (result.listing.resaleBasis || result.listing.typical !== null) {
           setResalePrice((current) => (current ? current : defaultResale(result.listing)));
         }
+        // Load fast SQLite-backed comparables and negotiation/seller signals for stored listings.
+        api.listingComparables(key, { watchId: result.listing.watchId, limit: 8 }, controller.signal)
+          .then((comps) => { if (active) setComparables(comps); })
+          .catch(() => {});
+        api.listingSignals(key, result.listing.watchId, controller.signal)
+          .then((signals) => { if (active) setNegotiation(signals.negotiation); })
+          .catch(() => {});
       })
       .catch(async () => {
         // Manual search results do not have stored observations yet, but their triage action can still persist.
         try {
-          const action = await api.listingAction(listing.marketplaceListingKey ?? listing.id);
+          const action = await api.listingAction(key);
           if (!active) return;
           setDetail((current) => ({ ...current, action }));
           setDecision(action.decision);
@@ -197,8 +322,9 @@ export default function ListingDetailDrawer({
       });
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [listing.id, listing.watchId, listing.marketplaceListingKey]);
+  }, [listing.id, listing.watchId, listing.marketplaceListingKey, listing.marketplace, listing.price]);
 
   // When Scout has no own resale basis or typical yet (e.g. Search results or learning watches),
   // prefill from the local OLX PC-parts market reference without ever overwriting user input.
@@ -207,31 +333,109 @@ export default function ListingDetailDrawer({
     setResalePrice(String(marketSuggested.resalePrice));
   }, [resaleTouched, resalePrice, marketSuggested]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !saving) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, saving]);
+  const flushPendingNote = useCallback(async () => {
+    const snap = stateRef.current;
+    if (snap.saving || snap.note === snap.savedNote) return;
+    try {
+      const result = await api.updateListingAction(snap.key, {
+        decision: snap.decision,
+        note: snap.note,
+        hidden: snap.hidden,
+      });
+      stateRef.current.savedNote = result.action.note;
+      onUpdated({
+        ...snap.listing,
+        decision: result.action.decision,
+        note: result.action.note,
+        hidden: result.action.hidden,
+      });
+    } catch {
+      // Closing or stepping proceeds even if the background note flush fails.
+    }
+  }, [onUpdated]);
 
-  const saveAction = async (nextDecision = decision, nextHidden = hidden) => {
+  const handleClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    void flushPendingNote().finally(() => {
+      onClose();
+    });
+  }, [flushPendingNote, onClose]);
+
+  const handleStep = useCallback((direction: "prev" | "next") => {
+    const step = direction === "prev" ? onPrev : onNext;
+    if (!step) return;
+    void flushPendingNote().finally(() => {
+      step();
+    });
+  }, [flushPendingNote, onNext, onPrev]);
+
+  const saveAction = useCallback(async (nextDecision = stateRef.current.decision, nextHidden = stateRef.current.hidden) => {
+    const snap = stateRef.current;
+    const wasHidden = snap.hidden;
     setSaving(true);
     setError(null);
     try {
-      const result = await api.updateListingAction(marketplaceListingKey, { decision: nextDecision, note, hidden: nextHidden });
-      const updatedListing = { ...detail.listing, decision: result.action.decision, note: result.action.note, hidden: result.action.hidden };
+      const result = await api.updateListingAction(snap.key, { decision: nextDecision, note: snap.note, hidden: nextHidden });
+      const updatedListing = { ...snap.listing, decision: result.action.decision, note: result.action.note, hidden: result.action.hidden };
       setDetail((current) => ({ ...current, listing: updatedListing, action: result.action }));
       setDecision(result.action.decision);
       setNote(result.action.note);
       setHidden(result.action.hidden);
       onUpdated(updatedListing);
+      if (wasHidden !== result.action.hidden) {
+        onHiddenChange?.(updatedListing, result.action.hidden);
+      }
     } catch (saveError) {
       setError(errorMessage(saveError));
     } finally {
       setSaving(false);
     }
-  };
+  }, [onHiddenChange, onUpdated]);
+
+  const toggleDecision = useCallback((option: ListingDecision) => {
+    void saveAction(stateRef.current.decision === option ? null : option, stateRef.current.hidden);
+  }, [saveAction]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (!stateRef.current.saving) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleClose();
+        }
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableTarget(event.target)) return;
+      const lower = event.key.toLowerCase();
+      if ((lower === "j" || event.key === "ArrowDown" || event.key === "ArrowRight") && onNext) {
+        event.preventDefault();
+        handleStep("next");
+      } else if ((lower === "k" || event.key === "ArrowUp" || event.key === "ArrowLeft") && onPrev) {
+        event.preventDefault();
+        handleStep("prev");
+      } else if (lower === "b" && !stateRef.current.saving) {
+        event.preventDefault();
+        toggleDecision("buy");
+      } else if (lower === "m" && !stateRef.current.saving) {
+        event.preventDefault();
+        toggleDecision("watch");
+      } else if (lower === "p" && !stateRef.current.saving) {
+        event.preventDefault();
+        toggleDecision("pass");
+      } else if (lower === "h" && !stateRef.current.saving) {
+        event.preventDefault();
+        void saveAction(stateRef.current.decision, !stateRef.current.hidden);
+      } else if (lower === "o" && stateRef.current.listing.url) {
+        event.preventDefault();
+        window.open(stateRef.current.listing.url, "_blank", "noopener,noreferrer");
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [handleClose, handleStep, onNext, onPrev, saveAction, toggleDecision]);
 
   const changeVariant = async (variantId: string | null) => {
     if (!currentListing.watchId) return;
@@ -263,33 +467,81 @@ export default function ListingDetailDrawer({
     }
   };
 
+  const runLiveCheck = async (includeSellerListings = false) => {
+    if (!storedListing || checkingLive || checkingSeller) return;
+    if (includeSellerListings) setCheckingSeller(true);
+    else setCheckingLive(true);
+    setLiveError(null);
+    try {
+      const result = await api.listingLiveCheck(marketplaceListingKey, {
+        watchId: currentListing.watchId,
+        sellerListings: includeSellerListings,
+      });
+      setLiveCheck(result.liveCheck);
+      setNegotiation(result.negotiation);
+    } catch (checkError) {
+      setLiveError(errorMessage(checkError));
+    } finally {
+      setCheckingLive(false);
+      setCheckingSeller(false);
+    }
+  };
+
   const chartPoints = detail.history.length
     ? detail.history
     : [{ price: currentListing.price, observedAt: currentListing.observedAt }];
   const priceChanged = new Set(chartPoints.map((point) => point.price)).size > 1;
   const facts = [
     currentListing.shippingAvailable === true ? "Shipping" : currentListing.shippingAvailable === false ? "Pickup only" : null,
+    effectiveNegotiable === true ? "Negotiable" : effectiveNegotiable === false ? "Fixed price" : null,
     currentListing.sellerType === "business" ? "Business seller" : currentListing.sellerType === "private" ? "Private seller" : null,
     currentListing.promoted ? "Promoted" : null,
     currentListing.condition || null,
     currentListing.location || null,
   ].filter(Boolean);
-  const toggleDecision = (option: ListingDecision) => void saveAction(decision === option ? null : option);
+
   return (
     <div
       className="listing-drawer-backdrop"
       role="presentation"
-      onMouseDown={(event) => event.target === event.currentTarget && !saving && onClose()}
+      onMouseDown={(event) => event.target === event.currentTarget && !saving && handleClose()}
     >
       <aside className="listing-drawer" role="dialog" aria-modal="true" aria-labelledby="listing-detail-title">
         <div className="listing-drawer-header">
-          <div>
+          <div className="listing-drawer-header-copy">
             <span className="drawer-kicker">{currentListing.marketplace} · {currentListing.watch}</span>
             <h2 id="listing-detail-title">{currentListing.title}</h2>
           </div>
-          <button className="icon-button" onClick={onClose} aria-label="Close listing details">
-            <X size={20} />
-          </button>
+          <div className="listing-drawer-header-controls">
+            {position && position.total > 1 ? (
+              <div className="drawer-stepper" role="group" aria-label="Navigate listings">
+                <button
+                  type="button"
+                  className="icon-button drawer-stepper-btn"
+                  disabled={!onPrev || saving}
+                  onClick={() => handleStep("prev")}
+                  aria-label="Previous listing"
+                  title="Previous listing (K / ↑)"
+                >
+                  <ChevronLeft size={17} />
+                </button>
+                <span className="drawer-stepper-count" aria-live="polite">{position.index} / {position.total}</span>
+                <button
+                  type="button"
+                  className="icon-button drawer-stepper-btn"
+                  disabled={!onNext || saving}
+                  onClick={() => handleStep("next")}
+                  aria-label="Next listing"
+                  title="Next listing (J / ↓)"
+                >
+                  <ChevronRight size={17} />
+                </button>
+              </div>
+            ) : null}
+            <button className="icon-button" onClick={handleClose} aria-label="Close listing details">
+              <X size={20} />
+            </button>
+          </div>
         </div>
         <div className="listing-drawer-body">
           <div className="drawer-hero">
@@ -297,7 +549,14 @@ export default function ListingDetailDrawer({
               <ListingThumbnail listing={currentListing} />
             </div>
             <div className="drawer-hero-copy">
-              <strong className="drawer-price">{formatPln(currentListing.price)}</strong>
+              <div className="drawer-price-row">
+                <strong className="drawer-price">{formatPln(currentListing.price)}</strong>
+                {effectiveNegotiable === true ? (
+                  <span className="negotiability-state negotiability-state--yes">Negotiable</span>
+                ) : effectiveNegotiable === false ? (
+                  <span className="negotiability-state negotiability-state--no">Fixed price</span>
+                ) : null}
+              </div>
               <span className="drawer-typical">
                 {currentListing.typical === null ? "Typical price is still learning" : (
                   <>
@@ -313,19 +572,39 @@ export default function ListingDetailDrawer({
             </div>
           </div>
           {facts.length ? <p className="drawer-facts">{facts.join(" · ")}</p> : null}
-          {verificationStatus && verificationStatus !== "not-configured" ? <VerificationLine status={verificationStatus} /> : null}
+
+          {verificationStatus && verificationStatus !== "not-configured" ? (
+            <VerificationLine
+              status={verificationStatus}
+              verification={currentListing.aiDescriptionVerification}
+              verificationError={currentListing.aiDescriptionVerificationError}
+              expanded={verificationNeedsAttention}
+            />
+          ) : null}
+
+          {storedListing ? (
+            <LiveCheckCard
+              listing={currentListing}
+              liveCheck={liveCheck}
+              checking={checkingLive}
+              error={liveError}
+              onCheck={() => void runLiveCheck(false)}
+            />
+          ) : null}
+
           {detail.duplicates?.length ? <CrossPosts copies={detail.duplicates} listing={currentListing} /> : null}
 
           <div className="decision-grid" role="group" aria-label="Decision">
             {(["buy", "watch", "pass"] as ListingDecision[]).map((option) => {
               const Icon = option === "buy" ? Check : option === "watch" ? Bell : X;
+              const shortcut = option === "buy" ? "B" : option === "watch" ? "M" : "P";
               return (
                 <button
                   type="button"
                   key={option}
                   className={`decision-button decision-button--${option} ${decision === option ? "decision-button--active" : ""}`}
                   aria-pressed={decision === option}
-                  title={decision === option ? "Click again to clear" : undefined}
+                  title={decision === option ? `Click again to clear (${shortcut})` : `${decisionLabels[option]} (${shortcut})`}
                   disabled={saving}
                   onClick={() => toggleDecision(option)}
                 >
@@ -378,10 +657,62 @@ export default function ListingDetailDrawer({
                 <p className="drawer-muted">Cost {formatPln(totalCost)}{resaleFee ? ` · seller fee ${formatPln(Math.round(resaleFee))}` : ""}{expectedMargin !== null ? ` · margin ${expectedMargin.toFixed(0)}%` : ""}. An estimate from asking prices, not sales.</p>
               </div>
             ) : null}
-            <button type="button" className="outline-button drawer-flip-button" disabled={addingFlip || flipAdded} onClick={() => void addFlip()}>
-              {addingFlip ? <LoaderCircle size={15} className="spin" /> : flipAdded ? <Check size={15} /> : <PackageCheck size={15} />}
-              {flipAdded ? "Added to Flips" : "I bought this"}
-            </button>
+            {existingFlip || flipAdded ? (
+              <div className="drawer-flip-tracked">
+                <span className="drawer-flip-tracked-label">
+                  <Check size={15} />
+                  Tracked in Flips{existingFlip ? ` (${formatPln(existingFlip.buyPrice)})` : ""}
+                </span>
+                {onOpenFlips ? (
+                  <button type="button" className="outline-button drawer-flip-open" onClick={() => onOpenFlips(existingFlip)}>
+                    Open in Flips
+                    <ArrowUpRight size={14} />
+                  </button>
+                ) : null}
+              </div>
+            ) : buyingOpen ? (
+              <div className="drawer-buy-form">
+                <div className="drawer-buy-fields">
+                  <label className="field-label">
+                    Negotiated buy price (zł)
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      autoFocus
+                      value={buyPriceInput}
+                      onChange={(event) => setBuyPriceInput(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter" && validBuyPrice && !addingFlip) { event.preventDefault(); void addFlip(); } }}
+                    />
+                  </label>
+                  <label className="field-label">
+                    Extra costs (zł)
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder="0"
+                      value={buyCostsInput}
+                      onChange={(event) => setBuyCostsInput(event.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="drawer-buy-actions">
+                  <button type="button" className="primary-button drawer-buy-save" disabled={!validBuyPrice || addingFlip} onClick={() => void addFlip()}>
+                    {addingFlip ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}
+                    {addingFlip ? "Saving…" : "Save to Flips"}
+                  </button>
+                  <button type="button" className="outline-button" disabled={addingFlip} onClick={() => setBuyingOpen(false)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button type="button" className="outline-button drawer-flip-button" disabled={addingFlip} onClick={openBuyForm}>
+                <PackageCheck size={15} />
+                I bought this
+              </button>
+            )}
           </section>
 
           <label className="drawer-note-label">
@@ -416,6 +747,16 @@ export default function ListingDetailDrawer({
             )}
           </section>
 
+          {negotiation ? (
+            <SellerSignalsSection
+              negotiation={negotiation}
+              checkingSeller={checkingSeller}
+              onFetchSellerListings={storedListing ? () => void runLiveCheck(true) : undefined}
+            />
+          ) : null}
+
+          {comparables ? <ComparablesSection comparables={comparables} /> : null}
+
           <MarketReferencePanel listing={currentListing} onResolved={setMarketRef} />
 
           {detail.variantGroups?.length && currentListing.watchId ? (
@@ -440,7 +781,7 @@ export default function ListingDetailDrawer({
           ) : null}
 
           {showDescriptionSafeguard && (detail.descriptionSnapshot || currentListing.aiDescriptionVerification) ? (
-            <details className="drawer-details">
+            <details className="drawer-details" open={verificationNeedsAttention}>
               <summary>Description check details</summary>
               {currentListing.aiDescriptionVerification?.summary ? <p className="drawer-section-copy">{currentListing.aiDescriptionVerification.summary}</p> : null}
               {currentListing.aiDescriptionVerification?.issues.length ? <div className="ai-normalization-warning"><AlertTriangle size={14} />{currentListing.aiDescriptionVerification.issues.join(" · ")}</div> : null}
@@ -505,7 +846,7 @@ export default function ListingDetailDrawer({
               type="button"
               disabled={saving}
               aria-label={hidden ? "Unhide listing" : "Hide listing"}
-              title={hidden ? "Show this listing again in the overview and alerts" : "Remove this listing from the overview and alerts without deleting its history"}
+              title={hidden ? "Show this listing again in the overview and alerts (H)" : "Remove this listing from the overview and alerts without deleting its history (H)"}
               onClick={() => void saveAction(decision, !hidden)}
             >
               {hidden ? <Eye size={15} /> : <EyeOff size={15} />}
@@ -518,10 +859,209 @@ export default function ListingDetailDrawer({
               </button>
             ) : null}
           </div>
-          <a className="primary-button" href={currentListing.url} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />Open listing</a>
+          <a className="primary-button" href={currentListing.url} target="_blank" rel="noopener noreferrer" title="Open listing (O)"><ExternalLink size={16} />Open listing</a>
         </div>
       </aside>
     </div>
+  );
+}
+
+/** One-click live availability & price check backed by POST /api/listing-live-check. */
+function LiveCheckCard({
+  listing,
+  liveCheck,
+  checking,
+  error,
+  onCheck,
+}: {
+  listing: Listing;
+  liveCheck: ListingLiveCheck | null;
+  checking: boolean;
+  error: string | null;
+  onCheck: () => void;
+}) {
+  const status = liveCheck?.availability.status ?? null;
+  const diff = liveCheck && liveCheck.price !== null ? Math.round(liveCheck.price - listing.price) : null;
+  return (
+    <div className={`drawer-live-check${status ? ` drawer-live-check--${status}` : ""}`}>
+      <div className="drawer-live-check-row">
+        <div className="drawer-live-check-copy">
+          {liveCheck ? (
+            <>
+              <strong>
+                {status === "live"
+                  ? "Live now"
+                  : status === "terminal"
+                    ? "No longer available"
+                    : "Availability unclear"}
+              </strong>
+              <span>
+                {status === "live" && liveCheck.price !== null
+                  ? liveCheck.priceChanged && diff !== null
+                    ? `${formatPln(liveCheck.price)} (${diff < 0 ? `dropped ${formatPln(Math.abs(diff))}` : `up ${formatPln(diff)}`})`
+                    : `Still ${formatPln(liveCheck.price)}`
+                  : liveCheck.availability.status !== "live"
+                    ? liveCheck.availability.reason
+                    : "Checked"}
+                {" · "}
+                {new Date(liveCheck.checkedAt).toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit" })}
+              </span>
+            </>
+          ) : (
+            <span>Verify current availability and price on {listing.marketplace}.</span>
+          )}
+        </div>
+        <button type="button" className="outline-button drawer-live-check-btn" disabled={checking} onClick={onCheck}>
+          {checking ? <LoaderCircle size={14} className="spin" /> : <Radio size={14} />}
+          {checking ? "Checking…" : liveCheck ? "Re-check" : "Check live"}
+        </button>
+      </div>
+      {liveCheck?.flags?.length ? (
+        <div className="drawer-live-flags">
+          {liveCheck.flags.map((flag) => (
+            <span key={`${flag.flag}-${flag.in}`} className="external-caveat external-caveat--warn" title={`Matched "${flag.match}" in ${flag.in}`}>
+              {flag.flag.replace(/_/g, " ")}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {error ? <div className="ai-normalization-error"><AlertTriangle size={13} />{error}</div> : null}
+    </div>
+  );
+}
+
+/** Seller & negotiation signals backed by GET /api/listing-signals & live checks. */
+function SellerSignalsSection({
+  negotiation,
+  checkingSeller,
+  onFetchSellerListings,
+}: {
+  negotiation: ListingNegotiation;
+  checkingSeller: boolean;
+  onFetchSellerListings?: () => void;
+}) {
+  const { daysListed, listedSince, priceDrops, seller, relists } = negotiation;
+  const hasAny = daysListed !== null || priceDrops.count > 0 || Boolean(seller) || Boolean(relists?.length);
+  if (!hasAny) return null;
+
+  return (
+    <section className="drawer-section" aria-label="Seller and negotiation signals">
+      <div className="drawer-section-heading">
+        <h3>Seller &amp; signals</h3>
+        {daysListed !== null ? (
+          <span className="drawer-muted">
+            {listedSince === "posted" ? `Posted ${daysListed}d ago` : `Seen ${daysListed}d`}
+          </span>
+        ) : null}
+      </div>
+      <div className="drawer-signal-pills">
+        {priceDrops.count > 0 ? (
+          <span className="drawer-signal-pill drawer-signal-pill--good">
+            <TrendingDown size={12} aria-hidden="true" />
+            {priceDrops.count} {priceDrops.count === 1 ? "drop" : "drops"} · −{formatPln(Math.round(priceDrops.total))}
+            {priceDrops.firstPrice ? ` (from ${formatPln(priceDrops.firstPrice)})` : ""}
+          </span>
+        ) : null}
+        {seller ? (
+          <span className="drawer-signal-pill">
+            {seller.type === "business" ? <Store size={12} aria-hidden="true" /> : <User size={12} aria-hidden="true" />}
+            {seller.name ? seller.name : seller.type === "business" ? "Business seller" : seller.type === "private" ? "Private seller" : `Seller #${seller.id}`}
+            {seller.otherListings.total !== null ? ` · ${seller.otherListings.total} other` : ""}
+          </span>
+        ) : null}
+        {relists?.length ? (
+          <span className="drawer-signal-pill drawer-signal-pill--warn">
+            <AlertTriangle size={12} aria-hidden="true" />
+            Relisted {relists.length}× (prev {formatPln(relists[0].price)})
+          </span>
+        ) : null}
+      </div>
+      {seller ? (
+        <div className="drawer-seller-other">
+          {seller.otherListings.items.length ? (
+            <details className="drawer-subdetails">
+              <summary>
+                Seller&apos;s other listings ({seller.otherListings.items.length}
+                {seller.otherListings.total !== null && seller.otherListings.total > seller.otherListings.items.length ? ` of ${seller.otherListings.total}` : ""}
+                {seller.otherListings.source === "marketplace" ? ", live" : " in Scout"})
+              </summary>
+              <ul className="drawer-comp-list">
+                {seller.otherListings.items.map((item) => (
+                  <li key={item.key}>
+                    <a href={item.url} target="_blank" rel="noopener noreferrer">
+                      <span className="drawer-comp-title">{item.title}</span>
+                      <strong className="drawer-comp-price">{formatPln(item.price)}</strong>
+                      <ExternalLink size={13} aria-hidden="true" />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+          {seller.otherListings.error ? <p className="drawer-section-copy">{seller.otherListings.error}</p> : null}
+          {onFetchSellerListings && seller.otherListings.source !== "marketplace" ? (
+            <button type="button" className="link-button drawer-seller-fetch" disabled={checkingSeller} onClick={onFetchSellerListings}>
+              {checkingSeller ? <LoaderCircle size={13} className="spin" /> : null}
+              {checkingSeller ? "Loading seller's live listings…" : "Load seller's live listings"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** Active comparable listings from the same watch/variant backed by GET /api/listing-comparables. */
+function ComparablesSection({ comparables }: { comparables: Comparables }) {
+  if (!comparables.watch || comparables.count === 0) return null;
+  const vs = comparables.vsMedian;
+  return (
+    <section className="drawer-section" aria-label="Active comparables">
+      <div className="drawer-section-heading">
+        <h3>Active comps</h3>
+        <span className="drawer-muted">
+          {comparables.count} {comparables.count === 1 ? "listing" : "listings"}
+          {comparables.condition ? ` · ${comparables.condition}` : ""}
+        </span>
+      </div>
+      {comparables.median !== null ? (
+        <p className="drawer-comp-summary">
+          Median <strong>{formatPln(comparables.median)}</strong>
+          {vs ? (
+            <>
+              {" · "}
+              <strong className={vs.pln < 0 ? "result-positive" : vs.pln > 0 ? "result-negative" : ""}>
+                {vs.pln < 0 ? `−${Math.abs(vs.percent).toFixed(1)}% (−${formatPln(Math.abs(vs.pln))})` : vs.pln > 0 ? `+${vs.percent.toFixed(1)}% (+${formatPln(vs.pln)})` : "at median"}
+              </strong>
+            </>
+          ) : null}
+        </p>
+      ) : null}
+      <ul className="drawer-comp-list">
+        {comparables.comparables.map((item) => {
+          const diff = Math.round(item.price - comparables.listing.price);
+          const meta = [item.condition, item.location, item.daysListed !== null ? `${item.daysListed}d` : null].filter(Boolean).join(" · ");
+          return (
+            <li key={item.key}>
+              <a href={item.url} target="_blank" rel="noopener noreferrer" title={item.title}>
+                <span className="drawer-comp-copy">
+                  <strong className="drawer-comp-title">{item.title}</strong>
+                  {meta ? <small>{meta}</small> : null}
+                </span>
+                <span className="drawer-comp-price-col">
+                  <strong className="drawer-comp-price">{formatPln(item.price)}</strong>
+                  <small className={diff < 0 ? "result-negative" : diff > 0 ? "result-positive" : "drawer-muted"}>
+                    {diff === 0 ? "same" : diff > 0 ? `+${formatPln(diff)}` : `−${formatPln(Math.abs(diff))}`}
+                  </small>
+                </span>
+                <ExternalLink size={13} aria-hidden="true" />
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="drawer-section-copy">{comparables.notes.join(" ")}</p>
+    </section>
   );
 }
 
@@ -567,12 +1107,49 @@ export function CrossPosts({ copies, listing, now = Date.now() }: { copies: Dupl
   );
 }
 
-/** The description check as one line, shown only when it actually ran. */
-function VerificationLine({ status }: { status: NonNullable<Listing["aiDescriptionVerificationStatus"]> }) {
+/** The description check result; expands Jev issues & summary by default on reject/unknown/fallback. */
+function VerificationLine({
+  status,
+  verification,
+  verificationError,
+  expanded,
+}: {
+  status: NonNullable<Listing["aiDescriptionVerificationStatus"]>;
+  verification?: Listing["aiDescriptionVerification"];
+  verificationError?: string | null;
+  expanded: boolean;
+}) {
   if (status === "pass") return <div className="description-verification-result description-verification-result--pass"><CheckCircle2 size={15} /><strong>Description looks fine</strong></div>;
-  if (status === "reject") return <div className="description-verification-result description-verification-result--reject"><AlertTriangle size={15} /><strong>Alert held:</strong><span>the description mentions a material issue.</span></div>;
-  if (status === "unknown") return <div className="description-verification-result description-verification-result--unknown"><AlertTriangle size={15} /><strong>Description not verified:</strong><span>the check gave no verdict, so alerts go out marked unverified.</span></div>;
-  if (status === "fallback") return <div className="description-verification-result description-verification-result--unknown"><AlertTriangle size={15} /><strong>Description not verified:</strong><span>the AI provider was down, so alerts go out marked unverified.</span></div>;
   if (status === "pending") return <div className="description-verification-result description-verification-result--pending"><LoaderCircle size={15} className="spin" /><strong>Checking the description…</strong></div>;
-  return null;
+  const heading = status === "reject"
+    ? "Alert held:"
+    : status === "fallback"
+      ? "Description not verified:"
+      : "Description not verified:";
+  const subtitle = status === "reject"
+    ? "the description mentions a material issue."
+    : status === "fallback"
+      ? "the AI provider was down, so alerts go out marked unverified."
+      : "the check gave no verdict, so alerts go out marked unverified.";
+  const toneClass = status === "reject" ? "reject" : "unknown";
+  return (
+    <div className={`description-verification-result description-verification-result--${toneClass} description-verification-result--block`}>
+      <div className="description-verification-head">
+        <AlertTriangle size={15} />
+        <strong>{heading}</strong>
+        <span>{subtitle}</span>
+      </div>
+      {expanded && verification?.summary ? (
+        <p className="description-verification-summary">{verification.summary}</p>
+      ) : null}
+      {expanded && verification?.issues?.length ? (
+        <ul className="description-verification-issues">
+          {verification.issues.map((issue) => <li key={issue}>{issue}</li>)}
+        </ul>
+      ) : null}
+      {expanded && verificationError ? (
+        <p className="description-verification-summary">{verificationError}</p>
+      ) : null}
+    </div>
+  );
 }

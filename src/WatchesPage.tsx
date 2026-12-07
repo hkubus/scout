@@ -7,8 +7,8 @@ import {
   Database,
   ListFilter,
   LoaderCircle,
-  MoreHorizontal,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -23,7 +23,7 @@ import { marketplaceColors } from "./data";
 import { AnalyticsTrendChart, formatAnalyticsDate, formatAnalyticsPrice } from "./AnalyticsTrendChart";
 import { NegotiationOutcomesCard } from "./NegotiationFigures";
 import type { ExternalPriceFigure, Watch, WatchAnalytics } from "./types";
-import { formatPln, PageHeader } from "./ui";
+import { ActionMenu, formatPln, PageHeader } from "./ui";
 
 const intervalLabel = (watch: Watch): string => {
   const overrides = watch.sourceIntervals;
@@ -81,7 +81,7 @@ export default function WatchesPage({
   onArchive: (watch: Watch) => void;
   onDelete: (watch: Watch) => void;
   onScan: (watch: Watch) => void;
-  onViewListings: (watch: Watch, strongOnly?: boolean) => void;
+  onViewListings: (watch: Watch, strongOnly?: boolean, variantKey?: string, variantLabel?: string) => void;
   onAnalytics: (watch: Watch) => void;
 }) {
   const [search, setSearch] = useState("");
@@ -128,7 +128,7 @@ export default function WatchesPage({
               onArchive={() => onArchive(watch)}
               onDelete={() => onDelete(watch)}
               onScan={() => onScan(watch)}
-              onListings={(strongOnly) => onViewListings(watch, strongOnly)}
+              onListings={(strongOnly, variantKey, variantLabel) => onViewListings(watch, strongOnly, variantKey, variantLabel)}
               onAnalytics={() => onAnalytics(watch)}
             />
           ))}
@@ -234,10 +234,9 @@ function WatchRow({
   onArchive: () => void;
   onDelete: () => void;
   onScan: () => void;
-  onListings: (strongOnly?: boolean) => void;
+  onListings: (strongOnly?: boolean, variantKey?: string, variantLabel?: string) => void;
   onAnalytics: () => void;
 }) {
-  const [menuOpen, setMenuOpen] = useState(false);
   const readiness = Number.isFinite(watch.readiness) ? Math.min(100, Math.max(0, watch.readiness)) : 0;
   const tags = watchTags(watch);
   const deals = [
@@ -276,14 +275,16 @@ function WatchRow({
             {watch.variants.map((variant) => {
               const ready = variant.readiness >= 100;
               return (
-                <span
+                <button
+                  type="button"
                   key={variant.key}
-                  className={`variant-chip ${ready ? "variant-chip--ready" : "variant-chip--learning"}`}
-                  title={`${variant.samples} / ${variant.targetSamples} samples · ${variant.observationHours}h observed`}
+                  className={`variant-chip variant-chip--clickable ${ready ? "variant-chip--ready" : "variant-chip--learning"}`}
+                  title={`Show ${variant.label} listings · ${variant.samples} / ${variant.targetSamples} samples · ${variant.observationHours}h observed`}
+                  onClick={() => onListings(false, variant.key, variant.label)}
                 >
                   <strong>{variant.label}</strong>
                   <small>{ready ? formatPln(variant.typical) : `${variant.samples}/${variant.targetSamples}`}</small>
-                </span>
+                </button>
               );
             })}
           </div>
@@ -342,6 +343,15 @@ function WatchRow({
         </button>
         <button
           className="icon-button"
+          disabled={busy}
+          onClick={onEdit}
+          title="Edit watch"
+          aria-label={`Edit ${watch.name}`}
+        >
+          <Pencil size={16} />
+        </button>
+        <button
+          className="icon-button"
           disabled={busy || Boolean(watch.archivedAt)}
           onClick={onToggle}
           title={watch.enabled ? "Pause" : "Resume"}
@@ -357,89 +367,18 @@ function WatchRow({
             <Play size={16} />
           )}
         </button>
-        <div className="menu-anchor">
-          <button
-            className="icon-button"
-            title="More actions"
-            aria-label={`More actions for ${watch.name}`}
-            aria-haspopup="menu"
-            aria-expanded={menuOpen}
-            onClick={() => setMenuOpen((value) => !value)}
-          >
-            <MoreHorizontal size={18} />
-          </button>
-          {menuOpen ? (
-            <div className="action-menu" role="menu">
-              <button
-                role="menuitem"
-                disabled={busy || !watch.enabled || Boolean(watch.archivedAt)}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onScan();
-                }}
-              >
-                <RefreshCw size={15} />
-                Scan now
-              </button>
-              <button
-                role="menuitem"
-                disabled={busy}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onEdit();
-                }}
-              >
-                <SlidersHorizontal size={15} />
-                Edit watch
-              </button>
-              <button
-                role="menuitem"
-                disabled={busy}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onToggleShipping();
-                }}
-              >
-                <Tag size={15} />
-                {watch.shippingOnly ? "Allow pickup-only" : "Require shipping"}
-              </button>
-              <button
-                role="menuitem"
-                disabled={busy}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onToggleAiRelevance();
-                }}
-              >
-                <ListFilter size={15} />
-                {watch.aiRelevance ? "Turn off AI relevance" : "Turn on AI relevance"}
-              </button>
-              <button
-                role="menuitem"
-                disabled={busy}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onArchive();
-                }}
-              >
-                <Archive size={15} />
-                {watch.archivedAt ? "Restore watch" : "Archive watch"}
-              </button>
-              <button
-                role="menuitem"
-                className="danger-action"
-                disabled={busy}
-                onClick={() => {
-                  setMenuOpen(false);
-                  onDelete();
-                }}
-              >
-                <Trash2 size={15} />
-                Permanently delete
-              </button>
-            </div>
-          ) : null}
-        </div>
+        <ActionMenu
+          label={`More actions for ${watch.name}`}
+          iconSize={18}
+          items={[
+            { label: "Scan now", icon: <RefreshCw size={15} />, disabled: busy || !watch.enabled || Boolean(watch.archivedAt), onSelect: onScan },
+            { label: "Edit watch", icon: <SlidersHorizontal size={15} />, disabled: busy, onSelect: onEdit },
+            { label: watch.shippingOnly ? "Allow pickup-only" : "Require shipping", icon: <Tag size={15} />, disabled: busy, onSelect: onToggleShipping },
+            { label: watch.aiRelevance ? "Turn off AI relevance" : "Turn on AI relevance", icon: <ListFilter size={15} />, disabled: busy, onSelect: onToggleAiRelevance },
+            { label: watch.archivedAt ? "Restore watch" : "Archive watch", icon: <Archive size={15} />, disabled: busy, onSelect: onArchive },
+            { label: "Permanently delete", icon: <Trash2 size={15} />, danger: true, disabled: busy, onSelect: onDelete },
+          ]}
+        />
       </div>
     </article>
   );

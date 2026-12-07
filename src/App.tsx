@@ -24,7 +24,7 @@ import { api, ApiError, forgetFeePresetsCache, forgetInFlightGets, forgetMarketW
 import { emptyDashboard } from "./data";
 import { reconnectPending, subscribe, subscribeStatus, type StreamStatus } from "./events";
 import { isListingActionEvent, patchListingRows } from "./listingActions";
-import { reuseUnchangedListings } from "./listingRows";
+import { listingRowKey, reuseUnchangedListings } from "./listingRows";
 import { allLiveResources, dashboardResources, eventResources, planFlush, streamDecidesConnection, type LiveResource } from "./liveRefresh";
 import ListingTable from "./ListingTable";
 import type { ListingsPreset } from "./ListingsPage";
@@ -32,7 +32,9 @@ import type { WatchPreset } from "./presets";
 import type {
   DashboardData,
   Listing,
+  ListingDecision,
   Marketplace,
+  NotificationRecord,
   Theme,
   View,
   Watch,
@@ -177,14 +179,17 @@ function takeBootTopDeals() {
 }
 
 /**
- * Overview's Top deals for one marketplace, as fetched; triage patches rows
- * in place. `failed`: the latest request for this marketplace failed.
+ * Overview's Top deals for one filter combination, as fetched; triage patches rows
+ * in place. `failed`: the latest request for this filter combination failed.
  */
-type TopDeals = { marketplace: "All" | Marketplace; listings: Listing[]; total: number; failed?: boolean };
+type OverviewFilter = { marketplace: "All" | Marketplace; watchId: string; untriagedOnly: boolean };
+const overviewFilterKey = (filter: OverviewFilter) => `${filter.marketplace}|${filter.watchId}|${filter.untriagedOnly ? 1 : 0}`;
+type TopDeals = { filterKey: string; listings: Listing[]; total: number; failed?: boolean };
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";
-type Toast = { message: string; type: "success" | "error" | "info" };
+type ToastAction = { label: string; onClick: () => void };
+type Toast = { message: string; type: "success" | "error" | "info"; action?: ToastAction };
 
 function useTheme() {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -354,7 +359,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [data, setData] = useState<DashboardData>(emptyDashboard);
   const [topDeals, setTopDeals] = useState<TopDeals | null>(null);
-  const [overviewMarketplace, setOverviewMarketplace] = useState<"All" | Marketplace>("All");
+  const [overviewFilter, setOverviewFilter] = useState<OverviewFilter>({ marketplace: "All", watchId: "All", untriagedOnly: false });
   const [isLoading, setIsLoading] = useState(true);
   const [connection, setConnection] = useState<
     "loading" | "online" | "offline"
@@ -370,6 +375,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const [listingsPreset, setListingsPreset] = useState<{ key: number; filters: ListingsPreset }>({ key: 0, filters: {} });
   const [analyticsWatch, setAnalyticsWatch] = useState<Watch | null>(null);
   const [selectedListing, setSelectedListing] = useState<Listing | null>(null);
+  const [drawerList, setDrawerList] = useState<Listing[]>([]);
   const [busyWatchIds, setBusyWatchIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -380,8 +386,8 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const refreshSequence = useRef(0);
 
   const notify = useCallback(
-    (message: string, type: Toast["type"] = "success") =>
-      setToast({ message, type }),
+    (message: string, type: Toast["type"] = "success", action?: ToastAction) =>
+      setToast({ message, type, action }),
     [],
   );
   // Live refresh (see liveRefresh.ts): server events only mark resources
@@ -400,7 +406,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const dashboardFetches = useRef(0);
   const connectorsSequence = useRef(0);
   const dealsSequence = useRef(0);
-  const overviewMarketplaceRef = useRef(overviewMarketplace);
+  const overviewFilterRef = useRef(overviewFilter);
   const streamStatus = useRef<StreamStatus | null>(null);
   const flushTimer = useRef<number | null>(null);
   const flushRef = useRef<() => Promise<void>>(async () => {});
@@ -448,14 +454,22 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   const refreshDeals = useCallback(async () => {
     const sequence = ++dealsSequence.current;
     dirty.current.delete("deals");
-    const marketplace = overviewMarketplaceRef.current;
+    const filter = overviewFilterRef.current;
+    const filterKey = overviewFilterKey(filter);
+    const isDefault = filter.marketplace === "All" && filter.watchId === "All" && !filter.untriagedOnly;
     const boot = takeBootTopDeals();
     try {
-      const page = await (boot && marketplace === "All" ? boot : api.listings(topDealsQuery(marketplace === "All" ? undefined : marketplace)));
+      const page = await (boot && isDefault
+        ? boot
+        : api.listings(topDealsQuery({
+            marketplace: filter.marketplace === "All" ? undefined : filter.marketplace,
+            watchId: filter.watchId === "All" ? undefined : filter.watchId,
+            untriagedOnly: filter.untriagedOnly,
+          })));
       if (sequence !== dealsSequence.current) return;
       // Unchanged rows keep their identity, so their memoized rows skip.
       setTopDeals((previous) => ({
-        marketplace,
+        filterKey,
         listings: previous ? reuseUnchangedListings(previous.listings, page.listings) : page.listings,
         total: page.pagination.total,
       }));
@@ -464,16 +478,17 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
       if (boot && error instanceof ApiError && error.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
       if (sequence !== dealsSequence.current) return;
       dirty.current.add("deals");
-      // Leave the loading state. Rows already shown for this marketplace stay;
-      // another marketplace's never stand in for it.
-      setTopDeals((previous) => previous?.marketplace === marketplace
+      // Leave the loading state. Rows already shown for this filter stay;
+      // another filter's never stand in for it.
+      setTopDeals((previous) => previous?.filterKey === filterKey
         ? { ...previous, failed: true }
-        : { marketplace, listings: [], total: 0, failed: true });
+        : { filterKey, listings: [], total: 0, failed: true });
     }
   }, []);
-  const changeOverviewMarketplace = useCallback((marketplace: "All" | Marketplace) => {
-    overviewMarketplaceRef.current = marketplace;
-    setOverviewMarketplace(marketplace);
+  const changeOverviewFilter = useCallback((patch: Partial<OverviewFilter>) => {
+    const next = { ...overviewFilterRef.current, ...patch };
+    overviewFilterRef.current = next;
+    setOverviewFilter(next);
     void refreshDeals();
   }, [refreshDeals]);
   const flush = useCallback(async () => {
@@ -616,20 +631,33 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
-  const openListing = useCallback((listing: Listing) => {
+  const openListing = useCallback((listing: Listing, list?: Listing[]) => {
     if (!drawerHistory.current) {
       window.history.pushState({ scoutDrawer: true }, "");
       drawerHistory.current = true;
     }
+    setDrawerList(list && list.length ? list : [listing]);
     setSelectedListing(listing);
   }, []);
   const closeListing = useCallback(() => {
     setSelectedListing(null);
+    setDrawerList([]);
     if (drawerHistory.current) {
       drawerHistory.current = false;
       window.history.back();
     }
   }, []);
+  const drawerIndex = useMemo(() => {
+    if (!selectedListing || !drawerList.length) return -1;
+    const key = listingRowKey(selectedListing);
+    return drawerList.findIndex((item) => listingRowKey(item) === key);
+  }, [drawerList, selectedListing]);
+  const stepDrawerPrev = useCallback(() => {
+    if (drawerIndex > 0) setSelectedListing(drawerList[drawerIndex - 1]);
+  }, [drawerIndex, drawerList]);
+  const stepDrawerNext = useCallback(() => {
+    if (drawerIndex >= 0 && drawerIndex < drawerList.length - 1) setSelectedListing(drawerList[drawerIndex + 1]);
+  }, [drawerIndex, drawerList]);
   const modalOpen = Boolean(showWatchDialog || editingFullWatch || analyticsWatch || showHistory || selectedListing);
   useEffect(() => {
     if (!modalOpen) return;
@@ -673,7 +701,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
   }, [modalOpen, sidebarOpen]);
   useEffect(() => {
     if (!toast) return;
-    const timeout = window.setTimeout(() => setToast(null), 3600);
+    const timeout = window.setTimeout(() => setToast(null), toast.action ? 5500 : 3600);
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
@@ -804,39 +832,88 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
     });
   const scanWatch = (watch: Watch) =>
     withBusyWatch(watch, async () => requestScan(watch.id));
-  const showWatchListings = (watch: Watch, strongOnly = false) =>
-    openView("listings", { watchId: watch.id, watchName: watch.name, ...(strongOnly ? { minStrength: 3, sort: "Strongest" as const } : {}) });
+  const showWatchListings = (watch: Watch, strongOnly = false, variantKey?: string, variantLabel?: string) =>
+    openView("listings", {
+      watchId: watch.id,
+      watchName: watch.name,
+      ...(variantKey ? { variantKey, variantLabel } : {}),
+      ...(strongOnly ? { minStrength: 3, sort: "Strongest" as const } : {}),
+    });
   const updateListingAction = useCallback((listing: Listing) => {
+    const key = listing.marketplaceListingKey ?? listing.id;
+    const patchItem = (item: Listing) =>
+      (item.marketplaceListingKey ?? item.id) === key || item.id === listing.id
+        ? { ...item, decision: listing.decision, note: listing.note, hidden: listing.hidden }
+        : item;
     setTopDeals((previous) => previous && {
       ...previous,
-      listings: previous.listings.map((item) =>
-        item.id === listing.id
-          ? { ...item, decision: listing.decision, note: listing.note, hidden: listing.hidden }
-          : item,
-      ),
+      listings: previous.listings.map(patchItem),
     });
-    setSelectedListing((current) =>
-      current?.id === listing.id ? { ...current, decision: listing.decision, note: listing.note, hidden: listing.hidden } : current,
-    );
+    setDrawerList((previous) => (previous.length ? previous.map(patchItem) : previous));
+    setSelectedListing((current) => (current ? patchItem(current) : current));
   }, []);
   // Stable, so the memoized SearchPage skips App re-renders (toasts, connection).
   const saveSearchAsWatch = useCallback((preset: WatchPreset) => {
     setWatchPreset(preset);
     setShowWatchDialog(true);
   }, []);
+  const showHiddenToast = useCallback((listing: Listing, nextHidden: boolean) => {
+    if (!nextHidden) {
+      notify("Listing unhidden.");
+      return;
+    }
+    const key = listing.marketplaceListingKey ?? listing.id;
+    notify("Listing hidden from the overview and alerts.", "success", {
+      label: "Undo",
+      onClick: () => {
+        setToast(null);
+        void api.updateListingAction(key, { hidden: false })
+          .then((result) => {
+            updateListingAction({ ...listing, decision: result.action.decision, note: result.action.note, hidden: result.action.hidden });
+            notify("Listing restored.");
+          })
+          .catch((error) => notify(errorMessage(error), "error"));
+      },
+    });
+  }, [notify, updateListingAction]);
   const toggleListingHidden = useCallback(async (listing: Listing) => {
     const nextHidden = !listing.hidden;
     try {
       // Hide-only save: the server keeps the stored decision and note.
       const result = await api.updateListingAction(listing.marketplaceListingKey ?? listing.id, { hidden: nextHidden });
+      const updated = { ...listing, decision: result.action.decision, note: result.action.note, hidden: result.action.hidden };
+      updateListingAction(updated);
+      showHiddenToast(updated, nextHidden);
+      return result.action;
+    } catch (error) {
+      notify(errorMessage(error), "error");
+      return null;
+    }
+  }, [notify, showHiddenToast, updateListingAction]);
+  const decideListing = useCallback(async (listing: Listing, decision: ListingDecision | null) => {
+    try {
+      const result = await api.updateListingAction(listing.marketplaceListingKey ?? listing.id, { decision });
       updateListingAction({ ...listing, decision: result.action.decision, note: result.action.note, hidden: result.action.hidden });
-      notify(nextHidden ? "Listing hidden from the overview and alerts." : "Listing unhidden.");
       return result.action;
     } catch (error) {
       notify(errorMessage(error), "error");
       return null;
     }
   }, [notify, updateListingAction]);
+  const openNotificationListing = useCallback(async (record: NotificationRecord) => {
+    if (!record.listingKey) return;
+    setShowHistory(false);
+    try {
+      const detail = await api.listingDetail(record.listingKey, record.watchId ?? undefined);
+      openListing(detail.listing);
+    } catch {
+      if (record.url) {
+        window.open(record.url, "_blank", "noopener,noreferrer");
+      } else {
+        notify("That listing is no longer in Scout's database.", "info");
+      }
+    }
+  }, [notify, openListing]);
 
   return (
     <div className="app-shell">
@@ -886,15 +963,17 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
         <Overview
           data={data}
           deals={topDeals}
-          marketplace={overviewMarketplace}
-          onMarketplace={changeOverviewMarketplace}
+          filter={overviewFilter}
+          onFilterChange={changeOverviewFilter}
           isLoading={isLoading}
           scanning={scanning}
+          keyboardPaused={modalOpen}
           onNewWatch={() => { setWatchPreset(null); setShowWatchDialog(true); }}
           onNavigate={openView}
           onScan={() => requestScan()}
           onSelectListing={openListing}
           onToggleHidden={toggleListingHidden}
+          onDecide={decideListing}
         />
         ) : null}
         {view === "search" ? (
@@ -941,8 +1020,10 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
               key={listingsPreset.key}
               refreshKey={listingsRefreshKey}
               preset={listingsPreset.filters}
+              keyboardPaused={modalOpen}
               onSelectListing={openListing}
               onToggleHidden={toggleListingHidden}
+              onDecide={decideListing}
             />
           </Suspense>
         ) : null}
@@ -1000,7 +1081,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
       ) : null}
       {showHistory ? (
         <Suspense fallback={<div className="modal-backdrop"><div className="table-loading"><LoaderCircle size={18} className="spin" />Loading notification history…</div></div>}>
-          <LazyHistoryDialog onClose={() => setShowHistory(false)} />
+          <LazyHistoryDialog onClose={() => setShowHistory(false)} onOpenListing={(record) => void openNotificationListing(record)} />
         </Suspense>
       ) : null}
       {selectedListing ? (
@@ -1009,7 +1090,15 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
             listing={selectedListing}
             onClose={closeListing}
             onUpdated={updateListingAction}
+            onHiddenChange={showHiddenToast}
             onFlipAdded={(flip) => notify(`${flip.title} added to Flips.`)}
+            onOpenFlips={() => {
+              closeListing();
+              openView("flips");
+            }}
+            position={drawerIndex >= 0 ? { index: drawerIndex + 1, total: drawerList.length } : null}
+            onPrev={drawerIndex > 0 ? stepDrawerPrev : undefined}
+            onNext={drawerIndex >= 0 && drawerIndex < drawerList.length - 1 ? stepDrawerNext : undefined}
             onCreateWatch={(preset) => {
               closeListing();
               setWatchPreset(preset);
@@ -1018,6 +1107,7 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
           />
         </Suspense>
       ) : null}
+      <MobileTabBar view={view} onNavigate={openView} />
       {toast ? (
         <div
           className={`toast toast--${toast.type}`}
@@ -1030,7 +1120,12 @@ function ScoutApp({ onLogout }: { onLogout: (() => void) | null }) {
           ) : (
             <CheckCircle2 size={18} />
           )}
-          {toast.message}
+          <span>{toast.message}</span>
+          {toast.action ? (
+            <button type="button" className="toast-action" onClick={toast.action.onClick}>
+              {toast.action.label}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -1152,42 +1247,82 @@ function SectionTabs({ view, onNavigate }: { view: View; onNavigate: (view: View
   );
 }
 
+/** Compact bottom navigation bar for phone/tablet viewports (<800px). */
+function MobileTabBar({ view, onNavigate }: { view: View; onNavigate: (view: View) => void }) {
+  const current = sectionFor(view);
+  return (
+    <nav className="mobile-tab-bar" aria-label="Bottom navigation">
+      {navSections.map((section) => {
+        const { label, icon: Icon } = section;
+        const target = section.views[0].id;
+        const active = section === current;
+        return (
+          <button
+            key={label}
+            type="button"
+            className={`mobile-tab${active ? " mobile-tab--active" : ""}`}
+            aria-current={active ? "page" : undefined}
+            onClick={() => onNavigate(target)}
+          >
+            <Icon size={19} strokeWidth={active ? 2.2 : 1.8} />
+            <span>{label}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
 function Overview({
   data,
   deals,
-  marketplace,
-  onMarketplace,
+  filter,
+  onFilterChange,
   isLoading,
   scanning,
+  keyboardPaused,
   onNewWatch,
   onNavigate,
   onScan,
   onSelectListing,
   onToggleHidden,
+  onDecide,
 }: {
   data: DashboardData;
-  /** Null until the first response; rows for another marketplace than `marketplace` mean it is still loading. */
+  /** Null until the first response; rows for another filter than `filter` mean it is still loading. */
   deals: TopDeals | null;
-  marketplace: "All" | Marketplace;
-  onMarketplace: (marketplace: "All" | Marketplace) => void;
+  filter: OverviewFilter;
+  onFilterChange: (patch: Partial<OverviewFilter>) => void;
   isLoading: boolean;
   scanning: boolean;
+  keyboardPaused: boolean;
   onNewWatch: () => void;
   onNavigate: (view: View, preset?: ListingsPreset) => void;
   onScan: () => void;
-  onSelectListing: (listing: Listing) => void;
+  onSelectListing: (listing: Listing, list?: Listing[]) => void;
   onToggleHidden: (listing: Listing) => void;
+  onDecide: (listing: Listing, decision: ListingDecision | null) => void;
 }) {
   // Strong+ deals still worth a look (not hidden, passed or filtered by AI),
   // ranked by the server. A row hidden or passed here leaves at once and a
   // spare row takes its place until the reconcile refetch.
-  const current = deals?.marketplace === marketplace ? deals : null;
+  const expectedKey = overviewFilterKey(filter);
+  const current = deals?.filterKey === expectedKey ? deals : null;
   const { topDeals, total } = useMemo(() => {
     if (!current) return { topDeals: [], total: 0 };
-    const deals = current;
-    const kept = deals.listings.filter((listing) => !listing.hidden && listing.decision !== "pass");
-    return { topDeals: kept.slice(0, TOP_DEALS), total: Math.max(kept.length, deals.total - (deals.listings.length - kept.length)) };
-  }, [current]);
+    const kept = current.listings.filter((listing) =>
+      !listing.hidden
+      && listing.decision !== "pass"
+      && (!filter.untriagedOnly || !listing.decision),
+    );
+    return { topDeals: kept.slice(0, TOP_DEALS), total: Math.max(kept.length, current.total - (current.listings.length - kept.length)) };
+  }, [current, filter.untriagedOnly]);
+  const selectListing = useCallback((listing: Listing) => onSelectListing(listing, topDeals), [onSelectListing, topDeals]);
+  const watchOptions = useMemo(
+    () => [{ value: "All", label: "All watches" }, ...data.watches.map((watch) => ({ value: watch.id, label: watch.name }))],
+    [data.watches],
+  );
+  const selectedWatch = filter.watchId === "All" ? null : data.watches.find((watch) => watch.id === filter.watchId) ?? null;
   const aiFilteredCount = data.stats.aiFiltered;
   const troubled = data.connectors.filter((connector) => connector.status === "Degraded" || connector.status === "Warning");
   const emptyState = useMemo(
@@ -1196,16 +1331,20 @@ function Overview({
         <div className="empty-state">
           <WifiOff size={25} />
           <strong>Couldn’t load top deals</strong>
-          <button className="link-button" onClick={() => onMarketplace(marketplace)}>Try again</button>
+          <button className="link-button" onClick={() => onFilterChange({})}>Try again</button>
         </div>
       ) : (
         <div className="empty-state">
           <Search size={25} />
-          <strong>No strong deals right now</strong>
-          <span>Strong-or-better listings, weighing both % and zł below typical, show up here.</span>
+          <strong>{filter.untriagedOnly ? "All caught up" : "No strong deals right now"}</strong>
+          <span>
+            {filter.untriagedOnly
+              ? "No untriaged strong deals match the current filters."
+              : "Strong-or-better listings, weighing both % and zł below typical, show up here."}
+          </span>
         </div>
       ),
-    [current?.failed, marketplace, onMarketplace],
+    [current?.failed, filter.untriagedOnly, onFilterChange],
   );
   return (
     <>
@@ -1256,23 +1395,50 @@ function Overview({
         <div className="section-heading-row">
           <h2>Top deals</h2>
           <div className="filters">
+            {data.watches.length > 0 ? (
+              <SelectControl
+                label="Watch"
+                value={filter.watchId}
+                options={watchOptions}
+                onChange={(value) => onFilterChange({ watchId: value })}
+              />
+            ) : null}
             <SelectControl
               label="Marketplace"
-              value={marketplace}
+              value={filter.marketplace}
               options={[{ value: "All", label: "All marketplaces" }, "OLX", "Allegro Lokalnie", "Vinted"]}
-              onChange={(value) => onMarketplace(value as "All" | Marketplace)}
+              onChange={(value) => onFilterChange({ marketplace: value as "All" | Marketplace })}
             />
+            <button
+              type="button"
+              className={`outline-button untriaged-toggle${filter.untriagedOnly ? " active-filter" : ""}`}
+              aria-pressed={filter.untriagedOnly}
+              onClick={() => onFilterChange({ untriagedOnly: !filter.untriagedOnly })}
+            >
+              Untriaged only
+            </button>
           </div>
         </div>
         <ListingTable
           listings={topDeals}
           isLoading={!current}
-          onSelect={onSelectListing}
+          onSelect={selectListing}
           onToggleHidden={onToggleHidden}
+          onDecide={onDecide}
+          keyboardTriage
+          keyboardPaused={keyboardPaused}
           empty={emptyState}
         />
         <div className="section-footer">
-          <button className="link-button" onClick={() => onNavigate("listings", { minStrength: 3, sort: "Strongest" })}>
+          <button
+            className="link-button"
+            onClick={() => onNavigate("listings", {
+              minStrength: 3,
+              sort: "Strongest",
+              ...(selectedWatch ? { watchId: selectedWatch.id, watchName: selectedWatch.name } : {}),
+              ...(filter.untriagedOnly ? { decision: "none" } : {}),
+            })}
+          >
             {total > topDeals.length ? `All ${total} strong deals` : "All listings"} <ArrowRight size={17} />
           </button>
           {aiFilteredCount ? (

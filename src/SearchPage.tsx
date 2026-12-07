@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, BarChart3, Bell, Check, ExternalLink, ListFilter, LoaderCircle, Search, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
 import { marketplaceColors } from "./data";
@@ -8,12 +8,71 @@ import { comparePriceToMarket, marketCaveats, suggestedResaleFromMarket } from "
 import type { WatchPreset } from "./presets";
 import { OlxCategoryPicker } from "./OlxCategoryPicker";
 import { listingAge } from "./listingSignals";
-import { discountDisplay, formatPln, ListingThumbnail, PageHeader } from "./ui";
+import { CONDITION_OPTIONS, discountDisplay, formatPln, ListingThumbnail, PageHeader, SelectControl } from "./ui";
 import { VerificationChecksEditor, cleanVerificationChecks } from "./VerificationChecksEditor";
 import type { ExternalPriceFigure, Listing, Marketplace, OlxCategory, SearchFilters, SearchScoredAgainst, SearchSourceStatus, VerificationCheck } from "./types";
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";
+
+export type SearchResultSort = "price" | "newest" | "negotiable";
+
+const resultSortOptions: Array<{ value: SearchResultSort; label: string }> = [
+  { value: "price", label: "Lowest price" },
+  { value: "newest", label: "Newest posted" },
+  { value: "negotiable", label: "Negotiable first" },
+];
+
+export function sortSearchListings(listings: Listing[], sort: SearchResultSort): Listing[] {
+  const copy = [...listings];
+  if (sort === "newest") {
+    return copy.sort((a, b) => {
+      const aTime = Date.parse(a.postedAt ?? a.observedAt);
+      const bTime = Date.parse(b.postedAt ?? b.observedAt);
+      const safeA = Number.isFinite(aTime) ? aTime : 0;
+      const safeB = Number.isFinite(bTime) ? bTime : 0;
+      if (safeB !== safeA) return safeB - safeA;
+      return a.price - b.price;
+    });
+  }
+  if (sort === "negotiable") {
+    const rank = (value: boolean | null | undefined) => (value === true ? 0 : value === false ? 2 : 1);
+    return copy.sort((a, b) => {
+      const diff = rank(a.priceNegotiable) - rank(b.priceNegotiable);
+      return diff !== 0 ? diff : a.price - b.price;
+    });
+  }
+  return copy.sort((a, b) => a.price - b.price);
+}
+
+/** Last search snapshot kept in memory across view switches so returning to Search restores results. */
+interface SavedSearchState {
+  query: string;
+  terms: string;
+  excluded: string;
+  minPrice: string;
+  maxPrice: string;
+  condition: string;
+  ownerType: string;
+  shippingOnly: boolean;
+  olxCategory: OlxCategory | null;
+  verificationChecks: VerificationCheck[];
+  searchedChecks: VerificationCheck[];
+  showUnconfirmed: boolean;
+  filtersOpen: boolean;
+  sources: Marketplace[];
+  listings: Listing[];
+  scoredAgainst: SearchScoredAgainst | null;
+  marketReference: ExternalPriceFigure | null;
+  sourceStatuses: SearchSourceStatus[];
+  exhausted: boolean;
+  page: number;
+  searched: boolean;
+  resultSort: SearchResultSort;
+  ignoreBackoff: boolean;
+}
+
+let savedSearchState: SavedSearchState | null = null;
 
 /** Stable id without depending on a secure context (`crypto.randomUUID`). */
 function makeSearchId() {
@@ -29,52 +88,102 @@ function mergeListings(current: Listing[], incoming: Listing[]) {
 }
 
 // Memoized with stable props from App, so App re-renders (toasts, connection) skip the page.
-export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSelectListing: (listing: Listing) => void; onSaveWatch: (preset: WatchPreset) => void }) {
-  const [query, setQuery] = useState("");
-  const [terms, setTerms] = useState("");
-  const [excluded, setExcluded] = useState("");
-  const [minPrice, setMinPrice] = useState("");
-  const [maxPrice, setMaxPrice] = useState("");
-  const [condition, setCondition] = useState("Any");
-  const [ownerType, setOwnerType] = useState("Any");
-  const [shippingOnly, setShippingOnly] = useState(false);
-  const [olxCategory, setOlxCategory] = useState<OlxCategory | null>(null);
+export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSelectListing: (listing: Listing, list?: Listing[]) => void; onSaveWatch: (preset: WatchPreset) => void }) {
+  const [query, setQuery] = useState(() => savedSearchState?.query ?? "");
+  const [terms, setTerms] = useState(() => savedSearchState?.terms ?? "");
+  const [excluded, setExcluded] = useState(() => savedSearchState?.excluded ?? "");
+  const [minPrice, setMinPrice] = useState(() => savedSearchState?.minPrice ?? "");
+  const [maxPrice, setMaxPrice] = useState(() => savedSearchState?.maxPrice ?? "");
+  const [condition, setCondition] = useState(() => savedSearchState?.condition ?? "Any");
+  const [ownerType, setOwnerType] = useState(() => savedSearchState?.ownerType ?? "Any");
+  const [shippingOnly, setShippingOnly] = useState(() => savedSearchState?.shippingOnly ?? false);
+  const [olxCategory, setOlxCategory] = useState<OlxCategory | null>(() => savedSearchState?.olxCategory ?? null);
   // Persisted across searches: once a user turns the Jev relevance filter off,
   // their next searches stay fast until they re-enable it here.
   const [aiRelevance, setAiRelevance] = useState(
     () => localStorage.getItem("scout-search-ai-relevance") !== "0",
   );
-  const [verificationChecks, setVerificationChecks] = useState<VerificationCheck[]>([]);
+  const [verificationChecks, setVerificationChecks] = useState<VerificationCheck[]>(() => savedSearchState?.verificationChecks ?? []);
   // The checks the shown results were searched with, so editing the form
   // does not relabel results it has not re-run.
-  const [searchedChecks, setSearchedChecks] = useState<VerificationCheck[]>([]);
+  const [searchedChecks, setSearchedChecks] = useState<VerificationCheck[]>(() => savedSearchState?.searchedChecks ?? []);
   // Require checks mean "only matches": unconfirmed rows hide unless asked for.
-  const [showUnconfirmed, setShowUnconfirmed] = useState(false);
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [sources, setSources] = useState<Marketplace[]>([
+  const [showUnconfirmed, setShowUnconfirmed] = useState(() => savedSearchState?.showUnconfirmed ?? false);
+  const [filtersOpen, setFiltersOpen] = useState(() => savedSearchState?.filtersOpen ?? false);
+  const [sources, setSources] = useState<Marketplace[]>(() => savedSearchState?.sources ?? [
     "OLX",
     "Allegro Lokalnie",
     "Vinted",
   ]);
-  const [listings, setListings] = useState<Listing[]>([]);
+  const [listings, setListings] = useState<Listing[]>(() => savedSearchState?.listings ?? []);
   // The watch whose typical priced the results ("auto" match), if any.
-  const [scoredAgainst, setScoredAgainst] = useState<SearchScoredAgainst | null>(null);
+  const [scoredAgainst, setScoredAgainst] = useState<SearchScoredAgainst | null>(() => savedSearchState?.scoredAgainst ?? null);
   // Local OLX PC-parts market reference for the searched query, when pcparts matches.
-  const [marketReference, setMarketReference] = useState<ExternalPriceFigure | null>(null);
-  const [sourceStatuses, setSourceStatuses] = useState<SearchSourceStatus[]>(
-    [],
-  );
+  const [marketReference, setMarketReference] = useState<ExternalPriceFigure | null>(() => savedSearchState?.marketReference ?? null);
+  const [sourceStatuses, setSourceStatuses] = useState<SearchSourceStatus[]>(() => savedSearchState?.sourceStatuses ?? []);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [exhausted, setExhausted] = useState(false);
-  const [page, setPage] = useState(1);
-  const [searched, setSearched] = useState(false);
+  const [exhausted, setExhausted] = useState(() => savedSearchState?.exhausted ?? false);
+  const [page, setPage] = useState(() => savedSearchState?.page ?? 1);
+  const [searched, setSearched] = useState(() => savedSearchState?.searched ?? false);
+  const [resultSort, setResultSort] = useState<SearchResultSort>(() => savedSearchState?.resultSort ?? "price");
   const [error, setError] = useState<string | null>(null);
   const searchSequence = useRef(0);
   const searchController = useRef<AbortController | null>(null);
   const searchIdRef = useRef("");
   // Load more keeps the "Search anyway" choice of the search it continues.
-  const ignoreBackoffRef = useRef(false);
+  const ignoreBackoffRef = useRef(savedSearchState?.ignoreBackoff ?? false);
+
+  useEffect(() => {
+    savedSearchState = {
+      query,
+      terms,
+      excluded,
+      minPrice,
+      maxPrice,
+      condition,
+      ownerType,
+      shippingOnly,
+      olxCategory,
+      verificationChecks,
+      searchedChecks,
+      showUnconfirmed,
+      filtersOpen,
+      sources,
+      listings,
+      scoredAgainst,
+      marketReference,
+      sourceStatuses,
+      exhausted,
+      page,
+      searched,
+      resultSort,
+      ignoreBackoff: ignoreBackoffRef.current,
+    };
+  }, [
+    query,
+    terms,
+    excluded,
+    minPrice,
+    maxPrice,
+    condition,
+    ownerType,
+    shippingOnly,
+    olxCategory,
+    verificationChecks,
+    searchedChecks,
+    showUnconfirmed,
+    filtersOpen,
+    sources,
+    listings,
+    scoredAgainst,
+    marketReference,
+    sourceStatuses,
+    exhausted,
+    page,
+    searched,
+    resultSort,
+  ]);
   const numericMin = minPrice === "" ? null : Number(minPrice);
   const numericMax = maxPrice === "" ? null : Number(maxPrice);
   const validPrices =
@@ -104,10 +213,18 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
     + (olxCategory && sources.includes("OLX") ? 1 : 0) + (aiRelevance ? 0 : 1)
     + (cleanVerificationChecks(verificationChecks).length ? 1 : 0);
   const requiresConfirmation = searchedChecks.some((check) => check.mode === "require");
-  const visibleListings = requiresConfirmation && !showUnconfirmed
-    ? listings.filter((listing) => listing.jevCheck === "passed")
-    : listings;
-  const hiddenUnconfirmed = listings.length - visibleListings.length;
+  const filteredListings = useMemo(
+    () => (requiresConfirmation && !showUnconfirmed
+      ? listings.filter((listing) => listing.jevCheck === "passed")
+      : listings),
+    [listings, requiresConfirmation, showUnconfirmed],
+  );
+  const visibleListings = useMemo(
+    () => sortSearchListings(filteredListings, resultSort),
+    [filteredListings, resultSort],
+  );
+  const hiddenUnconfirmed = listings.length - filteredListings.length;
+  const handleSelect = useCallback((listing: Listing) => onSelectListing(listing, visibleListings), [onSelectListing, visibleListings]);
   const toggleSource = (source: Marketplace) =>
     setSources((current) =>
       current.includes(source)
@@ -211,7 +328,7 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
         <div className="manual-search-query">
           <Search size={19} />
           <input
-            autoFocus
+            autoFocus={!searched}
             aria-label="Search marketplaces"
             placeholder="What are you looking for?"
             value={query}
@@ -276,9 +393,7 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
               <label className="field-label">
                 Condition
                 <select value={condition} onChange={(event) => setCondition(event.target.value)}>
-                  <option>Any</option>
-                  <option>New</option>
-                  <option>Used</option>
+                  {CONDITION_OPTIONS.map((option) => <option key={option}>{option}</option>)}
                 </select>
               </label>
               <label className="field-label" title="OLX and Vinted only">
@@ -396,7 +511,12 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
                   <strong>Show unconfirmed{hiddenUnconfirmed ? ` (${hiddenUnconfirmed})` : ""}</strong>
                 </label>
               ) : null}
-              <span className="toolbar-meta">Sorted by lowest price</span>
+              <SelectControl
+                label="Sort results"
+                value={resultSort}
+                options={resultSortOptions}
+                onChange={(value) => setResultSort(value as SearchResultSort)}
+              />
               {listings.length && !exhausted && page < 10 ? (
                 <button className="outline-button" type="button" disabled={loadingMore} onClick={loadMore}>
                   {loadingMore ? <LoaderCircle size={15} className="spin" /> : null}
@@ -414,7 +534,7 @@ export default memo(function SearchPage({ onSelectListing, onSaveWatch }: { onSe
           </p>
         ) : null}
         {visibleListings.length ? (
-          <SearchResultsTable listings={visibleListings} marketReference={marketReference} onSelect={onSelectListing} />
+          <SearchResultsTable listings={visibleListings} marketReference={marketReference} onSelect={handleSelect} />
         ) : loading ? (
           <div className="table-loading">
             <LoaderCircle size={20} className="spin" />
@@ -556,7 +676,7 @@ const SearchResultRow = memo(function SearchResultRow({ listing, marketReference
             ? "Pickup only"
             : "Unknown"}
       </span>
-      <span role="cell">
+      <span className="search-condition-cell" role="cell">
         {[listing.condition, listing.location]
           .filter(Boolean)
           .join(" · ") || "—"}

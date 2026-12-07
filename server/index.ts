@@ -131,7 +131,7 @@ app.addHook('onRequest', async (request, reply) => {
   // Other /mcp POSTs count like any API call; the handler charges live tool
   // calls to the expensive bucket once the body is parsed and auth passed.
   const connectedApp = route === '/mcp' && isConnectedAppToken(bearerToken(request.headers.authorization) ?? '');
-  const expensive = !connectedApp && (/\/search$|\/categories$|\/scan$|\/check$|\/scans$|\/compare-verification$|\/snapshot$|\/trend$|\/analytics$|\/listing-detail$|\/listing-draft$|\/flips\/import\/(?:url|screenshot)$|\/market-watches$|\/export(?:\/improvement)?$|\/settings\/(?:webhook|ntfy)\/test$|\/settings\/ai\/reset$|\/backup$|\/system\/update$/.test(route));
+  const expensive = !connectedApp && (/\/search$|\/categories$|\/scan$|\/check$|\/scans$|\/compare-verification$|\/snapshot$|\/trend$|\/analytics$|\/listing-detail$|\/listing-live-check$|\/listing-draft$|\/flips\/import\/(?:url|screenshot)$|\/market-watches$|\/export(?:\/improvement)?$|\/settings\/(?:webhook|ntfy)\/test$|\/settings\/ai\/reset$|\/backup$|\/system\/update$/.test(route));
   // Registration is public, so it gets the tightest bucket of its own.
   const limit = route === '/oauth/register' ? 10 : route === '/oauth/token' || route === CONSENT_PATH ? 30 : expensive ? 30 : connectedApp ? 120 : 240;
   // Snapshot images use the general limit so a screen of saved photos loads.
@@ -404,6 +404,40 @@ app.get('/api/listing-detail', async (request, reply) => {
   const parsed = z.object({ key: z.string().min(3).max(500), watchId: z.string().trim().min(1).max(160).optional() }).safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
   return service.listingDetail(parsed.data.key, parsed.data.watchId);
+});
+app.get('/api/listing-comparables', async (request, reply) => {
+  const parsed = z.object({
+    key: z.string().min(3).max(500),
+    watchId: z.string().trim().min(1).max(160).optional(),
+    limit: z.coerce.number().int().min(1).max(20).optional(),
+  }).strict().safeParse(request.query);
+  if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
+  return service.comparables({ listingKey: parsed.data.key, watchId: parsed.data.watchId, limit: parsed.data.limit });
+});
+app.get('/api/listing-signals', async (request, reply) => {
+  const parsed = z.object({
+    key: z.string().min(3).max(500),
+    watchId: z.string().trim().min(1).max(160).optional(),
+  }).strict().safeParse(request.query);
+  if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
+  const detail = await service.listingDetailForAgent(parsed.data.key, { watchId: parsed.data.watchId, format: 'compact', live: false, sellerListings: false });
+  return { negotiation: detail.negotiation };
+});
+app.post('/api/listing-live-check', async (request, reply) => {
+  const parsed = z.object({
+    key: z.string().min(3).max(500),
+    watchId: z.string().trim().min(1).max(160).optional(),
+    sellerListings: z.boolean().optional(),
+  }).strict().safeParse(request.body);
+  if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
+  const detail = await service.listingDetailForAgent(parsed.data.key, {
+    watchId: parsed.data.watchId,
+    format: 'compact',
+    include: ['description'],
+    live: true,
+    sellerListings: Boolean(parsed.data.sellerListings),
+  });
+  return { liveCheck: detail.liveCheck, negotiation: detail.negotiation };
 });
 app.get('/api/external-price', async (request, reply) => {
   const parsed = z.object({
@@ -683,6 +717,11 @@ const flipIdParams = z.object({ id: z.coerce.number().int().positive() });
 
 app.get('/api/flips', async () => flips.listEnriched(externalPrice));
 app.get('/api/flips/fee-presets', async () => ({ feePresets: flips.feePresets() }));
+app.get('/api/flips/by-listing', async (request, reply) => {
+  const parsed = z.object({ key: z.string().trim().min(3).max(500) }).strict().safeParse(request.query);
+  if (!parsed.success) return reply.code(400).send({ error: 'A listing key is required' });
+  return { flip: flips.findByListingKey(parsed.data.key) };
+});
 app.get('/api/flips/opportunities', async (request, reply) => {
   const parsed = z.object({ limit: z.coerce.number().int().min(1).max(30).optional().default(12) }).strict().safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'Invalid flip opportunities limit' });

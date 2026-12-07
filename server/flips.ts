@@ -298,6 +298,14 @@ export class FlipStore {
     return flipFromRow(row, this.photosByFlip(id).get(id) ?? []);
   }
 
+  /** Latest flip recorded for a marketplace listing key, or null when not tracked yet. */
+  findByListingKey(listingKey: string): Flip | null {
+    const row = this.stmt('SELECT * FROM flips WHERE listing_key = ? ORDER BY id DESC LIMIT 1').get(listingKey) as Record<string, any> | undefined;
+    if (!row) return null;
+    const id = Number(row.id);
+    return flipFromRow(row, this.photosByFlip(id).get(id) ?? []);
+  }
+
   /** A draft without `delivery` keeps the stored one, so older clients don't wipe it. */
   setListing(id: number, listing: FlipListing | null): Flip {
     const current = this.get(id);
@@ -567,10 +575,14 @@ export class FlipStore {
   }
 
   create(input: FlipInput): Flip {
+    const listingKey = input.listingKey?.trim() || null;
+    if (listingKey && this.findByListingKey(listingKey)) {
+      throw new ServiceError('This listing is already tracked in Flips.', 409);
+    }
     const now = new Date().toISOString();
     const result = this.db.prepare(`INSERT INTO flips (title, listing_key, watch_id, buy_channel, bought_on, buy_price_pln, buy_costs_pln, listed_on_json, note, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      input.title, input.listingKey ?? null, input.watchId ?? null, input.buyChannel, input.boughtOn, input.buyPrice, input.buyCosts ?? 0,
+      input.title, listingKey, input.watchId ?? null, input.buyChannel, input.boughtOn, input.buyPrice, input.buyCosts ?? 0,
       JSON.stringify([...new Set(input.listedOn ?? [])]), input.note ?? '', now, now,
     );
     this.onChange({ id: Number(result.lastInsertRowid) });

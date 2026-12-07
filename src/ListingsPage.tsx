@@ -5,7 +5,7 @@ import { subscribe } from "./events";
 import { applyListingActionToPage, isListingActionEvent, listingActionKey, type DecisionFilter, type ListingActionEvent } from "./listingActions";
 import { pageForFilters, reuseUnchangedListings } from "./listingRows";
 import ListingTable from "./ListingTable";
-import type { Listing, ListingAction, Marketplace } from "./types";
+import type { Listing, ListingAction, ListingDecision, Marketplace } from "./types";
 import { PageHeader, SelectControl } from "./ui";
 
 const PAGE_SIZE = 50;
@@ -18,6 +18,8 @@ type Visibility = "Visible" | "Hidden" | "AI" | "All";
 export type ListingsPreset = {
   watchId?: string;
   watchName?: string;
+  variantKey?: string;
+  variantLabel?: string;
   minStrength?: number;
   sort?: Sort;
   decision?: DecisionFilter;
@@ -52,18 +54,23 @@ const sortOptions = [
 export default function ListingsPage({
   refreshKey,
   preset,
+  keyboardPaused = false,
   onSelectListing,
   onToggleHidden,
+  onDecide,
 }: {
   /** Bumped when server events (scans, listing actions) leave the fetched page stale. */
   refreshKey: number;
   preset: ListingsPreset;
-  onSelectListing: (listing: Listing) => void;
+  keyboardPaused?: boolean;
+  onSelectListing: (listing: Listing, list?: Listing[]) => void;
   onToggleHidden: (listing: Listing) => Promise<ListingAction | null>;
+  onDecide: (listing: Listing, decision: ListingDecision | null) => Promise<ListingAction | null>;
 }) {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [watch, setWatch] = useState(preset.watchId ? { id: preset.watchId, name: preset.watchName ?? preset.watchId } : null);
+  const [variant, setVariant] = useState(preset.variantKey ? { key: preset.variantKey, label: preset.variantLabel ?? preset.variantKey } : null);
   const [marketplace, setMarketplace] = useState<"All" | Marketplace>("All");
   const [sort, setSort] = useState<Sort>(preset.sort ?? "Newest");
   const [minStrength, setMinStrength] = useState(preset.minStrength ?? 1);
@@ -85,11 +92,12 @@ export default function ListingsPage({
   const visibilityKey = visibility === "Visible" ? "visible" : visibility === "Hidden" ? "hidden" : "all";
   const aiFiltered = visibility === "AI" ? "only" : "exclude";
   const watchId = watch?.id ?? null;
+  const variantKey = variant?.key ?? null;
 
   // Every filter is applied by the API across all pages, so a filter change
   // restarts from page 1 instead of filtering only the loaded page. The page
   // is derived in the same render, so no request goes out with the old page.
-  const filtersKey = [watchId, debouncedSearch, marketplace, sortKey, minStrength, decision, visibility].join("|");
+  const filtersKey = [watchId, variantKey, debouncedSearch, marketplace, sortKey, minStrength, decision, visibility].join("|");
   const [storedPage, setPageState] = useState({ key: filtersKey, page: 1 });
   const pageState = pageForFilters(storedPage, filtersKey);
   if (pageState !== storedPage) setPageState(pageState);
@@ -102,6 +110,7 @@ export default function ListingsPage({
       page,
       pageSize: PAGE_SIZE,
       watchId: watchId ?? undefined,
+      variantKey: variantKey ?? undefined,
       q: debouncedSearch || undefined,
       marketplace: marketplace === "All" ? undefined : marketplace,
       sort: sortKey,
@@ -120,7 +129,7 @@ export default function ListingsPage({
         if (!controller.signal.aborted) setLoadingPage(false);
       });
     return () => controller.abort();
-  }, [page, watchId, debouncedSearch, marketplace, sortKey, minStrength, decision, visibilityKey, aiFiltered, refreshKey]);
+  }, [page, watchId, variantKey, debouncedSearch, marketplace, sortKey, minStrength, decision, visibilityKey, aiFiltered, refreshKey]);
 
   // Triage saves (this tab or another) patch the loaded page at once and drop
   // rows that left the decision/visibility filter; App schedules the refetch.
@@ -139,10 +148,15 @@ export default function ListingsPage({
     const action = await onToggleHidden(listing);
     if (action) applyListingAction({ key: listingActionKey(listing), decision: action.decision, hidden: action.hidden });
   }, [applyListingAction, onToggleHidden]);
+  const handleDecide = useCallback(async (listing: Listing, nextDecision: ListingDecision | null) => {
+    const action = await onDecide(listing, nextDecision);
+    if (action) applyListingAction({ key: listingActionKey(listing), decision: action.decision, hidden: action.hidden });
+  }, [applyListingAction, onDecide]);
 
   // Every page comes from the server, filtered and sorted; an unreachable API
   // leaves the table empty under the offline banner.
   const filtered = remoteListings ?? noListings;
+  const selectListing = useCallback((listing: Listing) => onSelectListing(listing, filtered), [filtered, onSelectListing]);
 
   const activeFilters = (marketplace !== "All" ? 1 : 0) + (minStrength > 1 ? 1 : 0) + (decision !== "All" ? 1 : 0) + (visibility !== "Visible" ? 1 : 0);
   const pageCount = pagination ? Math.max(1, Math.ceil(pagination.total / pagination.pageSize)) : 1;
@@ -191,7 +205,15 @@ export default function ListingsPage({
         {watch ? (
           <span className="active-filter">
             {watch.name}
-            <button type="button" onClick={() => setWatch(null)} aria-label="Show listings from every watch">
+            <button type="button" onClick={() => { setWatch(null); setVariant(null); }} aria-label="Show listings from every watch">
+              <X size={14} />
+            </button>
+          </span>
+        ) : null}
+        {variant ? (
+          <span className="active-filter">
+            Variant: {variant.label}
+            <button type="button" onClick={() => setVariant(null)} aria-label="Show all variants">
               <X size={14} />
             </button>
           </span>
@@ -203,7 +225,14 @@ export default function ListingsPage({
           </span>
         ) : null}
       </div>
-      <ListingTable listings={filtered} onSelect={onSelectListing} onToggleHidden={visibility === "AI" ? undefined : toggleHidden} />
+      <ListingTable
+        listings={filtered}
+        onSelect={selectListing}
+        onToggleHidden={visibility === "AI" ? undefined : toggleHidden}
+        onDecide={visibility === "AI" ? undefined : handleDecide}
+        keyboardTriage
+        keyboardPaused={keyboardPaused}
+      />
       {pagination && (pagination.page > 1 || pagination.hasNext) ? (
         <div className="research-pagination listings-pagination">
           <button className="outline-button" disabled={page <= 1 || loadingPage} onClick={() => goToPage(Math.max(1, page - 1))}>Previous</button>
