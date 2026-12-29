@@ -259,10 +259,10 @@ public struct FlipListing: Codable, Hashable, Sendable {
         let cleanCategory = category?.trimmingCharacters(in: .whitespacesAndNewlines)
         let allowedChannels = Set(FlipChannel.all.map(\.rawValue))
         var cleanPrices: [String: Double] = [:]
-        for (channel, value) in prices where allowedChannels.contains(channel) && value.isFinite && value > 0 {
+        for (channel, value) in prices where allowedChannels.contains(channel) && value.isFinite && value > 0 && value <= Profit.maxAmount {
             cleanPrices[channel] = value
         }
-        let cleanBasePrice = basePrice.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let cleanBasePrice = basePrice.flatMap { $0.isFinite && $0 > 0 && $0 <= Profit.maxAmount ? $0 : nil }
         let cleanDelivery = delivery.map { item in
             let size = item.parcelSize?.trimmingCharacters(in: .whitespacesAndNewlines)
             return FlipDelivery(shipping: item.shipping, pickup: item.pickup, parcelSize: (size?.isEmpty == false) ? size : nil)
@@ -465,6 +465,36 @@ public enum ReadyToList {
         "Before it can be listed, add \(joined(gaps))."
     }
 
+    public enum SaveOrder: Equatable, Sendable {
+        /// Save the listing draft first, then mark ready.
+        case saveThenMarkReady
+        /// Update ready channels first, then save the listing draft.
+        case markReadyThenSave
+        /// Cancel ready first (keeping listed channels), save the draft, then mark ready again.
+        case cancelThenSaveThenMarkReady
+    }
+
+    /// Plans the API call order to apply both a listing edit and a channel
+    /// selection when marking or updating "Ready to list", so the server's
+    /// completeness check never rejects a valid transition.
+    public static func saveOrder(
+        currentlyReady: Bool,
+        oldListing: FlipListing?,
+        oldChannels: [FlipChannel],
+        newListing: FlipListing,
+        newChannels: [FlipChannel],
+        photoCount: Int
+    ) -> SaveOrder {
+        guard currentlyReady else { return .saveThenMarkReady }
+        if gaps(listing: newListing, photoCount: photoCount, channels: oldChannels).isEmpty {
+            return .saveThenMarkReady
+        }
+        if gaps(listing: oldListing, photoCount: photoCount, channels: newChannels).isEmpty {
+            return .markReadyThenSave
+        }
+        return .cancelThenSaveThenMarkReady
+    }
+
     static func joined(_ items: [String]) -> String {
         items.count < 2 ? items.joined() : items.dropLast().joined(separator: ", ") + " and " + items[items.count - 1]
     }
@@ -639,6 +669,8 @@ public enum Profit {
     /// DAC7: a platform reports a seller after 30 sales or 2 000 € a year.
     public static let dac7Sales = 30
     public static let dac7Euro = 2_000
+    /// Maximum flip price accepted by the server (`flipAmount` in `server/index.ts`).
+    public static let maxAmount: Double = 10_000_000
 
     static func round2(_ value: Double) -> Double { (value * 100).rounded() / 100 }
 

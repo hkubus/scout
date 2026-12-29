@@ -494,6 +494,7 @@ struct FlipEditorView: View {
     @State private var photos: [FlipPhoto]
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var uploading = false
+    @State private var mutatingPhotos = false
     /// The flip as the server last returned it, for its listing draft and "Ready to list".
     @State private var listed: Flip?
     @State private var readyChannels: [FlipChannel]
@@ -667,16 +668,18 @@ struct FlipEditorView: View {
     private func currentFlipForListing(_ flip: Flip) -> Flip {
         var copy = flip
         copy.photos = photos
-        copy.listedOn = draft.listedOn
         return copy
     }
 
     private func applyListingUpdate(_ saved: Flip) {
+        let previousServerListedOn = listed?.listedOn ?? []
         let existingReady = readyChannels
         withAnimation {
             listed = saved
             photos = saved.photos ?? photos
-            draft.listedOn = saved.listedOn
+            if Set(saved.listedOn) != Set(previousServerListedOn) {
+                draft.listedOn = saved.listedOn
+            }
             let channels = saved.listingChannels ?? []
             readyChannels = saved.readyToList == true
                 ? channels.map(\.channel)
@@ -688,6 +691,8 @@ struct FlipEditorView: View {
         }
         onSaved(saved)
     }
+
+    private var isPhotoBusy: Bool { uploading || mutatingPhotos }
 
     @ViewBuilder
     private var photosSection: some View {
@@ -739,6 +744,7 @@ struct FlipEditorView: View {
                                     }
                                 }
                             }
+                            .disabled(isPhotoBusy)
                         }
                     }
                     .padding(.vertical, 4)
@@ -748,10 +754,10 @@ struct FlipEditorView: View {
                 HStack {
                     Label("Add photos", systemImage: "photo.on.rectangle.angled")
                     Spacer()
-                    if uploading { ProgressView() }
+                    if isPhotoBusy { ProgressView() }
                 }
             }
-            .disabled(uploading || photos.count >= Self.maxPhotos)
+            .disabled(isPhotoBusy || photos.count >= Self.maxPhotos)
             .onChange(of: pickerItems) { uploadPicked() }
         } header: {
             Text(verbatim: "Listing photos · \(photos.count) of \(Self.maxPhotos)")
@@ -855,7 +861,7 @@ struct FlipEditorView: View {
     }
 
     private func uploadPicked() {
-        guard !pickerItems.isEmpty, let client = model.client, let flipID = request.flipID else { return }
+        guard !pickerItems.isEmpty, !isPhotoBusy, let client = model.client, let flipID = request.flipID else { return }
         let items = pickerItems
         pickerItems = []
         uploading = true
@@ -885,7 +891,8 @@ struct FlipEditorView: View {
     }
 
     private func movePhoto(from source: Int, to destination: Int) {
-        guard source != destination,
+        guard !isPhotoBusy,
+              source != destination,
               photos.indices.contains(source),
               photos.indices.contains(destination),
               let client = model.client,
@@ -895,12 +902,14 @@ struct FlipEditorView: View {
         var next = photos
         let moved = next.remove(at: source)
         next.insert(moved, at: destination)
+        mutatingPhotos = true
         withAnimation {
             photos = next
             listed?.photos = next
         }
         error = nil
         Task { @MainActor in
+            defer { mutatingPhotos = false }
             do {
                 let updated = try await client.orderFlipPhotos(flipId: flipID, ids: next.map(\.id))
                 withAnimation {
@@ -920,8 +929,10 @@ struct FlipEditorView: View {
     }
 
     private func deletePhoto(_ photo: FlipPhoto) {
-        guard let client = model.client else { return }
+        guard !isPhotoBusy, let client = model.client else { return }
+        mutatingPhotos = true
         Task { @MainActor in
+            defer { mutatingPhotos = false }
             do {
                 try await client.deleteFlipPhoto(id: photo.id)
                 withAnimation {

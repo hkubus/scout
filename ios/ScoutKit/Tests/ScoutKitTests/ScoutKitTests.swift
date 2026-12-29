@@ -1151,14 +1151,14 @@ final class FlipTests: XCTestCase {
         XCTAssertEqual(ParcelSize.medium.label, "Medium (a larger box)")
 
         // Strict server Zod schema: condition, basePrice, parcelSize must be JSON null when nil;
-        // empty category must be omitted; invalid prices must be stripped.
+        // empty category must be omitted; invalid or excessive prices must be stripped.
         let listing = FlipListing(
             title: "  Sony WH-1000XM5  ",
             description: "Works great.",
             condition: nil,
             category: "   ",
-            prices: ["OLX": 899, "Allegro Lokalnie": 0, "Unknown": 500],
-            basePrice: nil,
+            prices: ["OLX": 899, "Allegro Lokalnie": 0, "Vinted": Profit.maxAmount + 1, "Unknown": 500],
+            basePrice: Profit.maxAmount + 1,
             delivery: FlipDelivery(shipping: true, pickup: false, parcelSize: nil)
         ).normalized()
         let encoded = try JSONEncoder().encode(listing)
@@ -1222,17 +1222,75 @@ final class FlipTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("a description"))
         }
 
-        // 5. Draft from a Scout-tracked flip (with listingKey) auto-imports a photo when none exist.
+        // 5. Draft from a Scout-tracked flip (with listingKey) auto-imports a fetchable photo when none exist.
         let tracked = try await client.createFlip(FlipDraft(title: "RTX 3080", listingKey: "OLX:12345", buyChannel: .olx, buyPrice: 1500))
+        XCTAssertEqual(tracked.readyToList, false, "demo POST /api/flips exposes readyToList state")
+        XCTAssertEqual(tracked.photos, [])
+        XCTAssertEqual(tracked.listingChannels, [])
         let trackedDraft = try await client.draftFlipListing(flipId: tracked.id)
         XCTAssertNotNil(trackedDraft.draft.source)
         XCTAssertEqual(trackedDraft.photosAdded, 1)
-        XCTAssertEqual(trackedDraft.flip.photos?.count, 1)
+        let importedPhoto = try XCTUnwrap(trackedDraft.flip.photos?.first)
+        let importedBytes = try await client.serverData(client.flipPhotoURL(id: importedPhoto.id))
+        XCTAssertTrue(importedBytes.starts(with: [0x89, 0x50, 0x4E, 0x47]), "demo imported photo returns valid PNG bytes instead of 404")
 
         // 6. Clearing a listing draft sends JSON null and succeeds when not ready to list.
         _ = try await client.cancelReadyToList(flipId: manual.id)
         let cleared = try await client.saveFlipListing(flipId: manual.id, listing: nil)
         XCTAssertNil(cleared.listing)
+    }
+
+    func testDemoReadyToListStateAndSaveOrdering() async throws {
+        let client = ScoutClient(baseURL: DemoTransport.baseURL, transport: DemoTransport())
+        let initial = try await client.flips()
+        let demoGPU = try XCTUnwrap(initial.flips.first { $0.id == 4 })
+        XCTAssertEqual(demoGPU.readyToList, false, "demo flips expose readyToList instead of nil")
+        XCTAssertEqual(demoGPU.photos, [])
+        XCTAssertEqual(demoGPU.listingChannels, [])
+
+        // Start with OLX + Vinted ready (both shipping and parcelSize set).
+        _ = try await client.uploadFlipPhoto(flipId: 4, jpeg: Data([0xFF, 0xD8, 0xFF, 0xE0, 1]))
+        var ready = try await client.markReadyToList(flipId: 4, channels: [.olx, .vinted])
+        let oldListing = try XCTUnwrap(ready.listing)
+
+        // Removing Vinted and clearing parcelSize at the same time must shrink channels first.
+        var olxOnly = oldListing
+        olxOnly.delivery = FlipDelivery(shipping: true, pickup: false, parcelSize: nil)
+        XCTAssertEqual(
+            ReadyToList.saveOrder(currentlyReady: true, oldListing: oldListing, oldChannels: [.olx, .vinted], newListing: olxOnly, newChannels: [.olx], photoCount: 1),
+            .markReadyThenSave
+        )
+        ready = try await client.markReadyToList(flipId: 4, channels: [.olx])
+        ready = try await client.saveFlipListing(flipId: 4, listing: olxOnly)
+        XCTAssertEqual(ready.listingChannels?.map(\.channel), [.olx])
+        XCTAssertNil(ready.listing?.delivery?.parcelSize)
+
+        // Swapping OLX (shipping, no parcelSize) -> Vinted (parcelSize, no shipping/pickup)
+        // simultaneously must cancel -> save -> markReady without hitting 400.
+        var vintedOnly = olxOnly
+        vintedOnly.delivery = FlipDelivery(shipping: false, pickup: false, parcelSize: ParcelSize.small.rawValue)
+        XCTAssertEqual(
+            ReadyToList.saveOrder(currentlyReady: true, oldListing: olxOnly, oldChannels: [.olx], newListing: vintedOnly, newChannels: [.vinted], photoCount: 1),
+            .cancelThenSaveThenMarkReady
+        )
+        _ = try await client.cancelReadyToList(flipId: 4)
+        _ = try await client.saveFlipListing(flipId: 4, listing: vintedOnly)
+        ready = try await client.markReadyToList(flipId: 4, channels: [.vinted])
+        XCTAssertEqual(ready.readyToList, true)
+        XCTAssertEqual(ready.listingChannels?.map(\.channel), [.vinted])
+        XCTAssertEqual(ready.listing?.delivery?.parcelSize, "small")
+
+        // Adding OLX while also turning shipping back on can save first, then mark ready.
+        var bothAgain = vintedOnly
+        bothAgain.delivery = FlipDelivery(shipping: true, pickup: false, parcelSize: ParcelSize.small.rawValue)
+        XCTAssertEqual(
+            ReadyToList.saveOrder(currentlyReady: true, oldListing: vintedOnly, oldChannels: [.vinted], newListing: bothAgain, newChannels: [.olx, .vinted], photoCount: 1),
+            .saveThenMarkReady
+        )
+        XCTAssertEqual(
+            ReadyToList.saveOrder(currentlyReady: false, oldListing: nil, oldChannels: [], newListing: bothAgain, newChannels: [.olx, .vinted], photoCount: 1),
+            .saveThenMarkReady
+        )
     }
 }
 

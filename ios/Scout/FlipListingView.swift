@@ -15,7 +15,8 @@ func flipPositiveAmount(_ text: String) -> Double? {
     guard !trimmed.isEmpty,
           let value = Double(trimmed.replacingOccurrences(of: ",", with: ".")),
           value.isFinite,
-          value > 0
+          value > 0,
+          value <= Profit.maxAmount
     else { return nil }
     return value
 }
@@ -65,6 +66,7 @@ struct FlipListingView: View {
 
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var uploadStatus: String?
+    @State private var mutatingPhotos = false
     @State private var drafting = false
     @State private var didAutoDraft = false
     @State private var draftNote: String?
@@ -262,10 +264,17 @@ struct FlipListingView: View {
 
     private var pricingSection: some View {
         Section {
-            LabeledContent("You want to receive") {
-                TextField("e.g. 1450", text: $basePriceText)
-                    .keyboardType(.decimalPad)
-                    .multilineTextAlignment(.trailing)
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("You want to receive") {
+                    TextField("e.g. 1450", text: $basePriceText)
+                        .keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing)
+                }
+                if !basePriceText.trimmingCharacters(in: .whitespaces).isEmpty && basePriceValue == nil {
+                    Text("Enter a price between 0 and 10 000 000 zł")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
             Toggle(isOn: $roundToNines) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -314,7 +323,7 @@ struct FlipListingView: View {
                         }
                     }
                 } else if !raw.isEmpty {
-                    Text("Enter a price above 0")
+                    Text("Enter a price between 0 and 10 000 000 zł")
                         .foregroundStyle(.red)
                 } else {
                     Text("Set a price")
@@ -395,6 +404,7 @@ struct FlipListingView: View {
                                     }
                                 }
                             }
+                            .disabled(isPhotoBusy)
                             .accessibilityLabel("Photo \(index + 1)\(index == 0 ? ", cover" : "")")
                         }
                     }
@@ -409,10 +419,10 @@ struct FlipListingView: View {
                 HStack {
                     Label(uploadStatus ?? "Add photos", systemImage: "photo.on.rectangle.angled")
                     Spacer()
-                    if uploadStatus != nil { ProgressView() }
+                    if isPhotoBusy { ProgressView() }
                 }
             }
-            .disabled(uploadStatus != nil || photos.count >= Self.maxPhotos)
+            .disabled(isPhotoBusy || photos.count >= Self.maxPhotos)
             .onChange(of: pickerItems) { uploadPicked() }
         } header: {
             Text(verbatim: "Photos · \(photos.count) of \(Self.maxPhotos)")
@@ -488,7 +498,9 @@ struct FlipListingView: View {
 
     // MARK: - Computed state
 
-    private var isBusy: Bool { saving || readying || uploadStatus != nil }
+    private var isPhotoBusy: Bool { uploadStatus != nil || mutatingPhotos }
+
+    private var isBusy: Bool { saving || readying || isPhotoBusy }
 
     private var trimmedTitle: String {
         title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -662,28 +674,36 @@ struct FlipListingView: View {
         }
     }
 
-    private func persistDraft(client: ScoutClient) async throws -> Flip {
-        var saved = try await client.saveFlipListing(flipId: flip.id, listing: builtListing)
-        if Set(listedOn) != Set(saved.listedOn) {
-            var patch = FlipDraft(flip: saved)
-            patch.listedOn = listedOn
-            saved = try await client.updateFlip(id: flip.id, draft: patch)
+    private func commitServerFlip(_ updated: Flip, syncReadyChannels: Bool = false) {
+        var next = updated
+        next.photos = next.photos ?? photos
+        withAnimation {
+            flip = next
+            if syncReadyChannels {
+                readyChannels = (next.listingChannels ?? []).map(\.channel)
+            }
         }
-        saved.photos = saved.photos ?? photos
-        return saved
+        onSaved(next)
     }
 
     private func save() {
         guard isValid, let client = model.client else { return }
         saving = true
         error = nil
+        let listingToSave = builtListing
+        let listedOnToSave = listedOn
         Task { @MainActor in
             defer { saving = false }
             do {
-                let saved = try await persistDraft(client: client)
-                flip = saved
+                var saved = try await client.saveFlipListing(flipId: flip.id, listing: listingToSave)
+                commitServerFlip(saved)
+                if Set(listedOnToSave) != Set(saved.listedOn) {
+                    var patch = FlipDraft(flip: saved)
+                    patch.listedOn = listedOnToSave
+                    saved = try await client.updateFlip(id: flip.id, draft: patch)
+                    commitServerFlip(saved)
+                }
                 model.play(.success)
-                onSaved(saved)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
@@ -695,19 +715,50 @@ struct FlipListingView: View {
         guard isValid, let client = model.client else { return }
         readying = true
         error = nil
+        let listingToSave = builtListing
+        let channelsToMark = readyChannels
+        let listedOnToSave = listedOn
+        let order = ReadyToList.saveOrder(
+            currentlyReady: flip.readyToList == true,
+            oldListing: flip.listing,
+            oldChannels: (flip.listingChannels ?? []).map(\.channel),
+            newListing: listingToSave,
+            newChannels: channelsToMark,
+            photoCount: photos.count
+        )
         Task { @MainActor in
             defer { readying = false }
             do {
-                _ = try await persistDraft(client: client)
-                var ready = try await client.markReadyToList(flipId: flip.id, channels: readyChannels)
-                ready.photos = ready.photos ?? photos
-                withAnimation {
-                    flip = ready
-                    readyChannels = (ready.listingChannels ?? []).map(\.channel)
-                    listedOn = ready.listedOn
+                var latest: Flip
+                switch order {
+                case .saveThenMarkReady:
+                    let saved = try await client.saveFlipListing(flipId: flip.id, listing: listingToSave)
+                    commitServerFlip(saved)
+                    latest = try await client.markReadyToList(flipId: flip.id, channels: channelsToMark)
+                    commitServerFlip(latest, syncReadyChannels: true)
+                case .markReadyThenSave:
+                    let shrunk = try await client.markReadyToList(flipId: flip.id, channels: channelsToMark)
+                    commitServerFlip(shrunk, syncReadyChannels: true)
+                    latest = try await client.saveFlipListing(flipId: flip.id, listing: listingToSave)
+                    commitServerFlip(latest, syncReadyChannels: true)
+                case .cancelThenSaveThenMarkReady:
+                    let cancelled = try await client.cancelReadyToList(flipId: flip.id)
+                    commitServerFlip(cancelled)
+                    let saved = try await client.saveFlipListing(flipId: flip.id, listing: listingToSave)
+                    commitServerFlip(saved)
+                    latest = try await client.markReadyToList(flipId: flip.id, channels: channelsToMark)
+                    commitServerFlip(latest, syncReadyChannels: true)
+                }
+                if Set(listedOnToSave) != Set(latest.listedOn) {
+                    var patch = FlipDraft(flip: latest)
+                    patch.listedOn = listedOnToSave
+                    let patched = try await client.updateFlip(id: flip.id, draft: patch)
+                    commitServerFlip(patched, syncReadyChannels: true)
+                    listedOn = patched.listedOn
+                } else {
+                    listedOn = latest.listedOn
                 }
                 model.play(.success)
-                onSaved(ready)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -721,14 +772,9 @@ struct FlipListingView: View {
         Task { @MainActor in
             defer { readying = false }
             do {
-                var cancelled = try await client.cancelReadyToList(flipId: flip.id)
-                cancelled.photos = cancelled.photos ?? photos
-                withAnimation {
-                    flip = cancelled
-                    readyChannels = (cancelled.listingChannels ?? []).map(\.channel)
-                }
+                let cancelled = try await client.cancelReadyToList(flipId: flip.id)
+                commitServerFlip(cancelled, syncReadyChannels: true)
                 model.play(.impact)
-                onSaved(cancelled)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -736,7 +782,7 @@ struct FlipListingView: View {
     }
 
     private func uploadPicked() {
-        guard !pickerItems.isEmpty, let client = model.client else { return }
+        guard !pickerItems.isEmpty, !isPhotoBusy, let client = model.client else { return }
         let items = pickerItems
         pickerItems = []
         error = nil
@@ -769,7 +815,8 @@ struct FlipListingView: View {
     }
 
     private func movePhoto(from source: Int, to destination: Int) {
-        guard source != destination,
+        guard !isPhotoBusy,
+              source != destination,
               photos.indices.contains(source),
               photos.indices.contains(destination),
               let client = model.client
@@ -778,12 +825,14 @@ struct FlipListingView: View {
         var next = photos
         let moved = next.remove(at: source)
         next.insert(moved, at: destination)
+        mutatingPhotos = true
         withAnimation {
             photos = next
             flip.photos = next
         }
         error = nil
         Task { @MainActor in
+            defer { mutatingPhotos = false }
             do {
                 let updated = try await client.orderFlipPhotos(flipId: flip.id, ids: next.map(\.id))
                 withAnimation {
@@ -803,9 +852,11 @@ struct FlipListingView: View {
     }
 
     private func deletePhoto(_ photo: FlipPhoto) {
-        guard let client = model.client else { return }
+        guard !isPhotoBusy, let client = model.client else { return }
+        mutatingPhotos = true
         error = nil
         Task { @MainActor in
+            defer { mutatingPhotos = false }
             do {
                 try await client.deleteFlipPhoto(id: photo.id)
                 withAnimation {

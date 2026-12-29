@@ -18,9 +18,18 @@ public actor DemoTransport: HTTPTransport {
     private var flips: [Flip]
     private var feePresets = FeePresets.defaults
     private var nextPhotoID = 100
-    private var photoData: [Int: Data] = [:]
+    private var photoData: [Int: (mime: String, data: Data)] = [:]
     private var connectedApps: [ConnectedApp]
     private let encoder = JSONEncoder()
+
+    /// Valid 1x1 PNG used for synthetic photos imported in demo mode.
+    static let demoPlaceholderPNG = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x38, 0x73, 0xE5, 0x2E,
+        0x00, 0x04, 0xED, 0x02, 0x7E, 0xF1, 0xFC, 0x3E, 0xB7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+    ])
 
     public init(now: Date = Date()) {
         let dashboard = Self.dashboard(now: now)
@@ -40,7 +49,8 @@ public actor DemoTransport: HTTPTransport {
             Flip(
                 id: id, title: title, listingKey: nil, watchId: nil, buyChannel: from, boughtOn: day(bought), buyPrice: price, buyCosts: costs,
                 listedOn: listed, soldOn: sold.map { day($0.day) }, saleChannel: sold?.on, salePrice: sold?.price, saleFee: sold?.fee,
-                saleCosts: sold?.costs, delisted: sold?.delisted ?? [], note: "", createdAt: stamp, updatedAt: stamp
+                saleCosts: sold?.costs, delisted: sold?.delisted ?? [], note: "", createdAt: stamp, updatedAt: stamp,
+                photos: [], readyToList: false, listingChannels: []
             )
         }
         var gpu = flip(4, "Gigabyte RTX 3070 Eagle OC 8GB", bought: -2, from: .vinted, price: 1_150, costs: 16.99, listed: [.olx, .allegroLokalnie], sold: nil)
@@ -298,7 +308,8 @@ public actor DemoTransport: HTTPTransport {
                 id: (flips.map(\.id).max() ?? 0) + 1, title: draft.title, listingKey: draft.listingKey, watchId: draft.watchId,
                 buyChannel: draft.buyChannel, boughtOn: draft.boughtOn, buyPrice: draft.buyPrice, buyCosts: draft.buyCosts,
                 listedOn: draft.listedOn, soldOn: nil, saleChannel: nil, salePrice: nil, saleFee: nil, saleCosts: nil,
-                delisted: [], note: draft.note, createdAt: stamp, updatedAt: stamp
+                delisted: [], note: draft.note, createdAt: stamp, updatedAt: stamp,
+                photos: [], readyToList: false, listingChannels: []
             )
             flips.append(flip)
             return try respond(["flip": flip], status: 201)
@@ -336,11 +347,11 @@ public actor DemoTransport: HTTPTransport {
             }
             return try respond(["ok": true])
         case "GET /api/flip-photos/:id":
-            guard let photoID = watchID.flatMap(Int.init), let bytes = photoData[photoID] else {
+            guard let photoID = watchID.flatMap(Int.init), let stored = photoData[photoID] else {
                 return try respond(["error": "Photo not found"], status: 404)
             }
-            let response = HTTPURLResponse(url: Self.baseURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/jpeg"])!
-            return (bytes, response)
+            let response = HTTPURLResponse(url: Self.baseURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": stored.mime])!
+            return (stored.data, response)
         case "GET /api/connected-apps":
             return try respond(["apps": connectedApps])
         case "DELETE /api/connected-apps/:id":
@@ -404,7 +415,9 @@ public actor DemoTransport: HTTPTransport {
                 source = ResaleListingDraft.Source(marketplace: flip.buyChannel.rawValue, title: flip.title, url: "https://demo.scout.invalid/listing/\(flip.id)", description: nil)
                 if (flip.photos ?? []).isEmpty {
                     nextPhotoID += 1
-                    flip.photos = [FlipPhoto(id: nextPhotoID, mime: "image/webp", byteSize: 12_345)]
+                    let bytes = Self.demoPlaceholderPNG
+                    photoData[nextPhotoID] = (mime: "image/png", data: bytes)
+                    flip.photos = [FlipPhoto(id: nextPhotoID, mime: "image/png", byteSize: bytes.count)]
                     photosAdded = 1
                     flips[index] = flip
                 }
@@ -461,7 +474,7 @@ public actor DemoTransport: HTTPTransport {
             guard body.starts(with: [0xFF, 0xD8, 0xFF]) else { return try respond(["error": "Photos must be JPEG, PNG or WebP"], status: 415) }
             nextPhotoID += 1
             let photo = FlipPhoto(id: nextPhotoID, mime: "image/jpeg", byteSize: body.count)
-            photoData[photo.id] = body
+            photoData[photo.id] = (mime: "image/jpeg", data: body)
             flips[index].photos = (flips[index].photos ?? []) + [photo]
             return try respond(["photo": photo], status: 201)
         default:
