@@ -235,6 +235,19 @@ public struct ScoutClient: Sendable {
         let _: OkResponse = try await send("DELETE", "/api/flips/\(id)", body: EmptyBody())
     }
 
+    /// Saves or clears the listing draft (title, description, condition,
+    /// category, per-platform prices, and delivery).
+    public func saveFlipListing(flipId: Int, listing: FlipListing?) async throws -> Flip {
+        let response: FlipResponse = try await send("PUT", "/api/flips/\(flipId)/listing", body: listing?.normalized())
+        return response.flip
+    }
+
+    /// Drafts a resale listing with AI (from the original tracked listing +
+    /// photos when `listingKey` is set, or from the operator's notes otherwise).
+    public func draftFlipListing(flipId: Int, notes: ListingDraftNotes = ListingDraftNotes()) async throws -> FlipListingDraftResult {
+        try await send("POST", "/api/flips/\(flipId)/listing-draft", body: notes, timeout: 60)
+    }
+
     /// Adds a listing photo (JPEG) to a flip; the server checks the bytes.
     public func uploadFlipPhoto(flipId: Int, jpeg: Data) async throws -> FlipPhoto {
         var request = request("/api/flips/\(flipId)/photos", timeout: 60)
@@ -245,6 +258,12 @@ public struct ScoutClient: Sendable {
         guard (200..<300).contains(response.statusCode) else { throw error(from: data, response) }
         let decoded: FlipPhotoResponse = try Self.decode(data)
         return decoded.photo
+    }
+
+    /// Reorders a flip's photos; `ids` must contain every photo of the flip once.
+    public func orderFlipPhotos(flipId: Int, ids: [Int]) async throws -> Flip {
+        let response: FlipResponse = try await send("PUT", "/api/flips/\(flipId)/photos/order", body: FlipPhotoOrderBody(ids: ids))
+        return response.flip
     }
 
     /// Marks a flip "Ready to list" on `channels` (or re-marks it, which

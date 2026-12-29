@@ -18,6 +18,7 @@ public actor DemoTransport: HTTPTransport {
     private var flips: [Flip]
     private var feePresets = FeePresets.defaults
     private var nextPhotoID = 100
+    private var photoData: [Int: Data] = [:]
     private var connectedApps: [ConnectedApp]
     private let encoder = JSONEncoder()
 
@@ -315,8 +316,31 @@ public actor DemoTransport: HTTPTransport {
             flips.removeAll { String($0.id) == watchID }
             return try respond(["ok": true])
         case "DELETE /api/flip-photos/:id":
-            for index in flips.indices { flips[index].photos?.removeAll { String($0.id) == watchID } }
+            for index in flips.indices {
+                if let photos = flips[index].photos, photos.contains(where: { String($0.id) == watchID }) {
+                    let flip = flips[index]
+                    if flip.readyToList == true {
+                        let channels = (flip.listingChannels ?? []).map(\.channel)
+                        let gaps = ReadyToList.gaps(listing: flip.listing, photoCount: photos.count - 1, channels: channels)
+                        if !gaps.isEmpty {
+                            return try respond(["error": "This flip is ready to list, so its draft must keep \(gaps.joined(separator: ", ")). Cancel “Ready to list” first to change that."], status: 400)
+                        }
+                    }
+                    flips[index].photos?.removeAll { String($0.id) == watchID }
+                    if let photoID = watchID.flatMap(Int.init) { photoData.removeValue(forKey: photoID) }
+                    let stamp = ISO8601DateFormatter().string(from: Date())
+                    flips[index].updatedAt = stamp
+                    flips[index].listingRevisedAt = stamp
+                    break
+                }
+            }
             return try respond(["ok": true])
+        case "GET /api/flip-photos/:id":
+            guard let photoID = watchID.flatMap(Int.init), let bytes = photoData[photoID] else {
+                return try respond(["error": "Photo not found"], status: 404)
+            }
+            let response = HTTPURLResponse(url: Self.baseURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/jpeg"])!
+            return (bytes, response)
         case "GET /api/connected-apps":
             return try respond(["apps": connectedApps])
         case "DELETE /api/connected-apps/:id":
@@ -325,6 +349,86 @@ public actor DemoTransport: HTTPTransport {
             }
             connectedApps.removeAll { String($0.id) == watchID }
             return try respond(["ok": true])
+        case "PUT /api/flips/:id/listing":
+            guard let index = flips.firstIndex(where: { String($0.id) == watchID }) else {
+                return try respond(["error": "Flip not found"], status: 404)
+            }
+            var flip = flips[index]
+            let incoming = try JSONDecoder().decode(FlipListing?.self, from: request.httpBody ?? Data())
+            let next: FlipListing?
+            if var incoming {
+                if incoming.delivery == nil {
+                    incoming.delivery = flip.listing?.delivery ?? FlipDelivery()
+                }
+                next = incoming.normalized()
+            } else {
+                next = nil
+            }
+            if flip.readyToList == true {
+                let channels = (flip.listingChannels ?? []).map(\.channel)
+                let gaps = ReadyToList.gaps(listing: next, photoCount: flip.photos?.count ?? 0, channels: channels)
+                if !gaps.isEmpty {
+                    return try respond(["error": "This flip is ready to list, so its draft must keep \(gaps.joined(separator: ", ")). Cancel “Ready to list” first to change that."], status: 400)
+                }
+            }
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            flip.listing = next
+            flip.updatedAt = stamp
+            flip.listingRevisedAt = stamp
+            flips[index] = flip
+            return try respond(["flip": flip])
+        case "POST /api/flips/:id/listing-draft":
+            guard let index = flips.firstIndex(where: { String($0.id) == watchID }) else {
+                return try respond(["error": "Flip not found"], status: 404)
+            }
+            var flip = flips[index]
+            let notes = (try? JSONDecoder().decode(ListingDraftNotes.self, from: request.httpBody ?? Data())) ?? ListingDraftNotes()
+            let draftTitle = [notes.title, flip.listing?.title, flip.title]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? flip.title
+            let existingNotes = [notes.description ?? flip.listing?.description ?? "", flip.note]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            let description: String
+            if existingNotes.isEmpty {
+                description = "Sprzedam \(draftTitle).\n\nStan bardzo dobry, w pełni sprawny i przetestowany przed wystawieniem. Możliwa wysyłka lub odbiór osobisty."
+            } else {
+                description = "Sprzedam \(draftTitle).\n\n\(existingNotes)\n\nW pełni sprawny. Możliwa wysyłka lub odbiór osobisty."
+            }
+            let condition = notes.condition ?? flip.listing?.condition ?? ListingCondition.likeNew.rawValue
+            let category = flip.listing?.category ?? (draftTitle.lowercased().contains("rtx") ? "Karty graficzne" : "Elektronika")
+            var photosAdded = 0
+            let source: ResaleListingDraft.Source?
+            if flip.listingKey != nil {
+                source = ResaleListingDraft.Source(marketplace: flip.buyChannel.rawValue, title: flip.title, url: "https://demo.scout.invalid/listing/\(flip.id)", description: nil)
+                if (flip.photos ?? []).isEmpty {
+                    nextPhotoID += 1
+                    flip.photos = [FlipPhoto(id: nextPhotoID, mime: "image/webp", byteSize: 12_345)]
+                    photosAdded = 1
+                    flips[index] = flip
+                }
+            } else {
+                source = nil
+            }
+            let draft = ResaleListingDraft(title: String(draftTitle.prefix(70)), description: description, condition: condition, category: category, method: "ai", source: source)
+            return try respond(FlipListingDraftResult(draft: draft, photosAdded: photosAdded, flip: flip))
+        case "PUT /api/flips/:id/photos/order":
+            guard let index = flips.firstIndex(where: { String($0.id) == watchID }) else {
+                return try respond(["error": "Flip not found"], status: 404)
+            }
+            let body = try JSONDecoder().decode([String: [Int]].self, from: request.httpBody ?? Data())
+            let ids = body["ids"] ?? []
+            let current = flips[index].photos ?? []
+            let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+            guard ids.count == current.count, Set(ids).count == ids.count, ids.allSatisfy({ byID[$0] != nil }) else {
+                return try respond(["error": "Send every photo of this flip exactly once"], status: 400)
+            }
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            flips[index].photos = ids.compactMap { byID[$0] }
+            flips[index].updatedAt = stamp
+            flips[index].listingRevisedAt = stamp
+            return try respond(["flip": flips[index]])
         case "PUT /api/flips/:id/ready", "DELETE /api/flips/:id/ready":
             guard let index = flips.firstIndex(where: { String($0.id) == watchID }) else {
                 return try respond(["error": "Flip not found"], status: 404)
@@ -357,6 +461,7 @@ public actor DemoTransport: HTTPTransport {
             guard body.starts(with: [0xFF, 0xD8, 0xFF]) else { return try respond(["error": "Photos must be JPEG, PNG or WebP"], status: 415) }
             nextPhotoID += 1
             let photo = FlipPhoto(id: nextPhotoID, mime: "image/jpeg", byteSize: body.count)
+            photoData[photo.id] = body
             flips[index].photos = (flips[index].photos ?? []) + [photo]
             return try respond(["photo": photo], status: 201)
         default:

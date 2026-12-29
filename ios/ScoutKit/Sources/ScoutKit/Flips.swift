@@ -144,6 +144,80 @@ public struct Flip: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Listing condition values accepted by Scout and mapped to OLX, Allegro Lokalnie, and Vinted.
+public enum ListingCondition: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case newWithTags = "new-with-tags"
+    case new = "new"
+    case likeNew = "like-new"
+    case good = "good"
+    case damaged = "damaged"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .newWithTags: "New with tags"
+        case .new: "New"
+        case .likeNew: "Used, like new"
+        case .good: "Used, good"
+        case .damaged: "Damaged / for parts"
+        }
+    }
+
+    public func marketplaceLabel(for channel: FlipChannel) -> String? {
+        switch (self, channel) {
+        case (.newWithTags, .olx): "Nowe"
+        case (.newWithTags, .allegroLokalnie): "Nowy"
+        case (.newWithTags, .vinted): "Nowy z metką"
+        case (.new, .olx): "Nowe"
+        case (.new, .allegroLokalnie): "Nowy"
+        case (.new, .vinted): "Nowy bez metki"
+        case (.likeNew, .olx): "Używane"
+        case (.likeNew, .allegroLokalnie): "Używany"
+        case (.likeNew, .vinted): "Bardzo dobry"
+        case (.good, .olx): "Używane"
+        case (.good, .allegroLokalnie): "Używany"
+        case (.good, .vinted): "Dobry"
+        case (.damaged, .olx): "Uszkodzone"
+        case (.damaged, .allegroLokalnie): "Uszkodzony"
+        case (.damaged, .vinted): "Zadowalający"
+        default: nil
+        }
+    }
+
+    /// Marketplace wording summary for the editor footer.
+    public var marketplaceSummary: String {
+        FlipChannel.platforms.compactMap { channel in
+            marketplaceLabel(for: channel).map { "\(channel.rawValue): \($0)" }
+        }.joined(separator: " · ")
+    }
+}
+
+/// Vinted's parcel sizes, mirroring `PARCEL_SIZES` in `src/profit.ts`.
+public enum ParcelSize: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case small
+    case medium
+    case large
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .small: "Small (fits a shoebox)"
+        case .medium: "Medium (a larger box)"
+        case .large: "Large (a moving box)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .small: "Small"
+        case .medium: "Medium"
+        case .large: "Large"
+        }
+    }
+}
+
 public struct FlipListing: Codable, Hashable, Sendable {
     public var title: String
     public var description: String
@@ -169,6 +243,59 @@ public struct FlipListing: Codable, Hashable, Sendable {
     public func price(on channel: FlipChannel) -> Double? {
         prices[channel.rawValue] ?? basePrice
     }
+
+    /// Plain text for pasting into marketplace apps when listing manually.
+    public var copyableText: String {
+        [title.trimmingCharacters(in: .whitespacesAndNewlines), description.trimmingCharacters(in: .whitespacesAndNewlines)]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    /// Normalizes fields to match the strict server schema (`PUT /api/flips/:id/listing`).
+    public func normalized() -> FlipListing {
+        let trimmedTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        let trimmedDescription = String(description.prefix(9000))
+        let cleanCondition = condition?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCategory = category?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedChannels = Set(FlipChannel.all.map(\.rawValue))
+        var cleanPrices: [String: Double] = [:]
+        for (channel, value) in prices where allowedChannels.contains(channel) && value.isFinite && value > 0 {
+            cleanPrices[channel] = value
+        }
+        let cleanBasePrice = basePrice.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let cleanDelivery = delivery.map { item in
+            let size = item.parcelSize?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FlipDelivery(shipping: item.shipping, pickup: item.pickup, parcelSize: (size?.isEmpty == false) ? size : nil)
+        }
+        return FlipListing(
+            title: trimmedTitle,
+            description: trimmedDescription,
+            condition: (cleanCondition?.isEmpty == false) ? cleanCondition : nil,
+            category: (cleanCategory?.isEmpty == false) ? String(cleanCategory!.prefix(80)) : nil,
+            prices: cleanPrices,
+            basePrice: cleanBasePrice,
+            delivery: cleanDelivery
+        )
+    }
+
+    // The server's strict Zod schema requires `condition` and `basePrice` to be
+    // present (JSON null when unset), while `category` must be omitted when unset.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(title, forKey: .title)
+        try container.encode(description, forKey: .description)
+        try container.encode(condition, forKey: .condition)
+        if let category = category?.trimmingCharacters(in: .whitespacesAndNewlines), !category.isEmpty {
+            try container.encode(String(category.prefix(80)), forKey: .category)
+        }
+        try container.encode(prices, forKey: .prices)
+        try container.encode(basePrice, forKey: .basePrice)
+        try container.encodeIfPresent(delivery, forKey: .delivery)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title, description, condition, category, prices, basePrice, delivery
+    }
 }
 
 public struct FlipDelivery: Codable, Hashable, Sendable {
@@ -182,6 +309,100 @@ public struct FlipDelivery: Codable, Hashable, Sendable {
         self.pickup = pickup
         self.parcelSize = parcelSize
     }
+
+    // The server's strict Zod schema requires `parcelSize` to be present (JSON null when unset).
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(shipping, forKey: .shipping)
+        try container.encode(pickup, forKey: .pickup)
+        try container.encode(parcelSize, forKey: .parcelSize)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shipping, pickup, parcelSize
+    }
+}
+
+/// Optional notes sent to `POST /api/flips/:id/listing-draft` when a flip has no tracked source listing.
+public struct ListingDraftNotes: Codable, Hashable, Sendable {
+    public var title: String?
+    public var description: String?
+    public var condition: String?
+
+    public init(title: String? = nil, description: String? = nil, condition: String? = nil) {
+        self.title = title
+        self.description = description
+        self.condition = condition
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let title {
+            let trimmed = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            if !trimmed.isEmpty { try container.encode(trimmed, forKey: .title) }
+        }
+        if let description {
+            try container.encode(String(description.prefix(9000)), forKey: .description)
+        }
+        if let condition = condition?.trimmingCharacters(in: .whitespacesAndNewlines), !condition.isEmpty {
+            try container.encode(condition, forKey: .condition)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case title, description, condition }
+}
+
+/// A resale listing drafted by AI (or copied from the original listing when AI is not configured).
+public struct ResaleListingDraft: Codable, Hashable, Sendable {
+    public struct Source: Codable, Hashable, Sendable {
+        public var marketplace: String
+        public var title: String
+        public var url: String
+        public var description: String?
+
+        public init(marketplace: String, title: String, url: String, description: String? = nil) {
+            self.marketplace = marketplace
+            self.title = title
+            self.url = url
+            self.description = description
+        }
+    }
+
+    public var title: String
+    public var description: String
+    public var condition: String?
+    public var category: String
+    /// `"ai"` when OpenRouter rewrote it, `"copy"` when copied from the original text.
+    public var method: String
+    /// The listing it was bought through; nil when written from the operator's notes.
+    public var source: Source?
+
+    public init(title: String, description: String, condition: String?, category: String, method: String, source: Source? = nil) {
+        self.title = title
+        self.description = description
+        self.condition = condition
+        self.category = category
+        self.method = method
+        self.source = source
+    }
+}
+
+/// Response of `POST /api/flips/:id/listing-draft`.
+public struct FlipListingDraftResult: Codable, Hashable, Sendable {
+    public var draft: ResaleListingDraft
+    public var photosAdded: Int
+    public var flip: Flip
+
+    public init(draft: ResaleListingDraft, photosAdded: Int, flip: Flip) {
+        self.draft = draft
+        self.photosAdded = photosAdded
+        self.flip = flip
+    }
+}
+
+/// Body of `PUT /api/flips/:id/photos/order`.
+struct FlipPhotoOrderBody: Encodable {
+    var ids: [Int]
 }
 
 /// How posting a flip on one marketplace went. Open like `FlipChannel`.
@@ -424,6 +645,22 @@ public enum Profit {
     public static func saleFee(salePrice: Double, preset: FeePreset) -> Double {
         guard salePrice.isFinite, salePrice > 0 else { return 0 }
         return round2(salePrice * preset.percent / 100 + preset.fixed)
+    }
+
+    /// Asking price on a platform that leaves the same amount as `receive` on a
+    /// fee-free one, rounded up to whole złoty. Display-only suggestion.
+    public static func suggestedListingPrice(receive: Double, preset: FeePreset) -> Double? {
+        guard receive.isFinite, receive > 0 else { return nil }
+        let share = 1 - preset.percent / 100
+        guard share > 0 else { return nil }
+        return ceil((receive + preset.fixed) / share)
+    }
+
+    /// The nearest price ending in 9.99 (1450 -> 1449.99, 1525 -> 1529.99).
+    /// Prices under 5 zł have no such neighbour and are kept.
+    public static func roundToNines(_ price: Double) -> Double {
+        guard price.isFinite, price >= 5 else { return price }
+        return round2(((price + 0.01) / 10).rounded() * 10 - 0.01)
     }
 
     /// Share of the typical asking price a resale is assumed to fetch without better evidence.

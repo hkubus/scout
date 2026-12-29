@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 import ScoutKit
 
 /// The Flips tab.
@@ -21,6 +22,7 @@ struct FlipsView: View {
     @State private var data: FlipsData?
     @State private var error: String?
     @State private var editor: FlipEditorRequest?
+    @State private var listingFlip: Flip?
     @State private var selling: Flip?
     /// Deleted on screen, waiting for their Undo toast to go away.
     @State private var pendingDeletes: Set<Int> = []
@@ -103,7 +105,10 @@ struct FlipsView: View {
             }
         }
         .sheet(item: $editor) { request in
-            FlipEditorView(request: request) { saved in replace(saved) }
+            FlipEditorView(request: request, feePresets: data?.feePresets ?? .defaults) { saved in replace(saved) }
+        }
+        .sheet(item: $listingFlip) { flip in
+            FlipListingView(flip: flip, feePresets: data?.feePresets ?? .defaults) { saved in replace(saved) }
         }
         .sheet(item: $selling) { flip in
             SellFlipView(flip: flip, feePresets: data?.feePresets ?? .defaults) { saved in replace(saved) }
@@ -197,9 +202,14 @@ struct FlipsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if !flip.isSold, flip.readyToList == true, let records = flip.listingChannels {
+                    if !flip.isSold, flip.readyToList != true, let draftLine = listingDraftSummary(flip) {
+                        Text(verbatim: draftLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !flip.isSold, let records = flip.listingChannels, !records.isEmpty {
                         Label {
-                            Text(verbatim: records.map { "\($0.channel.rawValue) \($0.status.label.lowercased())" }.joined(separator: " · "))
+                            Text(verbatim: (flip.readyToList == true ? "Ready: " : "") + records.map { "\($0.channel.rawValue) \($0.status.label.lowercased())" }.joined(separator: " · "))
                         } icon: {
                             Image(systemName: records.contains { $0.status == .failed } ? "exclamationmark.triangle.fill" : "paperplane")
                         }
@@ -234,6 +244,14 @@ struct FlipsView: View {
             } label: {
                 Label("Delete", systemImage: "trash")
             }
+            if !flip.isSold {
+                Button {
+                    listingFlip = flip
+                } label: {
+                    Label("Listing", systemImage: "megaphone")
+                }
+                .tint(.scoutBlue)
+            }
             Button {
                 editor = .edit(flip)
             } label: {
@@ -253,6 +271,21 @@ struct FlipsView: View {
                 selling = flip
             } label: {
                 Label(flip.isSold ? "Edit sale" : "Mark as sold", systemImage: "banknote")
+            }
+            if !flip.isSold {
+                Button {
+                    listingFlip = flip
+                } label: {
+                    Label("Listing text & photos", systemImage: "megaphone")
+                }
+            }
+            if let copyText = flip.listing?.copyableText, !copyText.isEmpty {
+                Button {
+                    UIPasteboard.general.string = copyText
+                    model.play(.selection)
+                } label: {
+                    Label("Copy listing text", systemImage: "doc.on.doc")
+                }
             }
             if flip.isSold {
                 Button {
@@ -280,6 +313,22 @@ struct FlipsView: View {
                 Label("Delete", systemImage: "trash")
             }
         }
+    }
+
+    private func listingDraftSummary(_ flip: Flip) -> String? {
+        let photoCount = flip.photos?.count ?? 0
+        guard flip.listing != nil || photoCount > 0 else { return nil }
+        var parts = ["Listing draft"]
+        if let ask = flip.listing?.basePrice
+            ?? flip.listing?.prices[FlipChannel.olx.rawValue]
+            ?? flip.listing?.prices[FlipChannel.allegroLokalnie.rawValue]
+            ?? flip.listing?.prices[FlipChannel.vinted.rawValue] {
+            parts.append(Format.zl(ask))
+        }
+        if photoCount > 0 {
+            parts.append("\(photoCount) photo\(photoCount == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func replace(_ flip: Flip) {
@@ -423,20 +472,18 @@ private struct CalendarDateField: View {
 }
 
 private func amount(_ text: String) -> Double? {
-    let trimmed = text.trimmingCharacters(in: .whitespaces)
-    if trimmed.isEmpty { return 0 }
-    guard let value = Double(trimmed.replacingOccurrences(of: ",", with: ".")), value.isFinite, value >= 0 else { return nil }
-    return value
+    flipAmount(text)
 }
 
 private func amountText(_ value: Double) -> String {
-    value == 0 ? "" : (value.rounded() == value ? String(Int(value)) : String(value))
+    flipAmountText(value)
 }
 
 struct FlipEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let request: FlipEditorRequest
+    let feePresets: FeePresets
     var onSaved: (Flip) -> Void
 
     @State private var draft: FlipDraft
@@ -447,15 +494,17 @@ struct FlipEditorView: View {
     @State private var photos: [FlipPhoto]
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var uploading = false
-    /// The flip as the server last returned it, for "Ready to list".
+    /// The flip as the server last returned it, for its listing draft and "Ready to list".
     @State private var listed: Flip?
     @State private var readyChannels: [FlipChannel]
     @State private var readying = false
+    @State private var editingListing = false
 
     private static let maxPhotos = 20
 
-    init(request: FlipEditorRequest, onSaved: @escaping (Flip) -> Void) {
+    init(request: FlipEditorRequest, feePresets: FeePresets = .defaults, onSaved: @escaping (Flip) -> Void) {
         self.request = request
+        self.feePresets = feePresets
         self.onSaved = onSaved
         _draft = State(initialValue: request.draft)
         _buyPrice = State(initialValue: amountText(request.draft.buyPrice))
@@ -505,6 +554,9 @@ struct FlipEditorView: View {
                     TextField("Optional", text: $draft.note, axis: .vertical)
                         .lineLimit(1...4)
                 }
+                if let listed, !listed.isSold {
+                    listingSection(listed)
+                }
                 if request.flipID != nil {
                     photosSection
                 }
@@ -535,7 +587,106 @@ struct FlipEditorView: View {
                 }
             }
             .interactiveDismissDisabled(saving)
+            .sheet(isPresented: $editingListing) {
+                if let listed {
+                    FlipListingView(flip: currentFlipForListing(listed), feePresets: feePresets) { saved in
+                        applyListingUpdate(saved)
+                    }
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func listingSection(_ flip: Flip) -> some View {
+        let listing = flip.listing
+        Section {
+            if let listing {
+                if !listing.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(verbatim: listing.description)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                } else {
+                    Text("No description yet")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                let meta = listingMeta(listing)
+                if !meta.isEmpty {
+                    Text(verbatim: meta)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("No listing text, prices, or delivery set yet.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                editingListing = true
+            } label: {
+                Label(
+                    listing == nil ? "Create listing & generate description" : "Edit listing text, prices & delivery",
+                    systemImage: "megaphone"
+                )
+            }
+            if let copyText = listing?.copyableText, !copyText.isEmpty {
+                Button {
+                    UIPasteboard.general.string = copyText
+                    model.play(.selection)
+                } label: {
+                    Label("Copy title & description", systemImage: "doc.on.doc")
+                }
+            }
+        } header: {
+            Text("Listing draft")
+        } footer: {
+            Text("Generate a description with AI, set condition, category, per-platform prices, and delivery options.")
+        }
+    }
+
+    private func listingMeta(_ listing: FlipListing) -> String {
+        var parts: [String] = []
+        if let condition = listing.condition.flatMap({ ListingCondition(rawValue: $0)?.label ?? ($0.isEmpty ? nil : $0) }) {
+            parts.append(condition)
+        }
+        if let category = listing.category, !category.isEmpty {
+            parts.append(category)
+        }
+        let channelPrices = FlipChannel.platforms.compactMap { channel -> String? in
+            guard let price = listing.price(on: channel) else { return nil }
+            return "\(channel.rawValue) \(Format.zl(price))"
+        }
+        if !channelPrices.isEmpty {
+            parts.append(channelPrices.joined(separator: " · "))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func currentFlipForListing(_ flip: Flip) -> Flip {
+        var copy = flip
+        copy.photos = photos
+        copy.listedOn = draft.listedOn
+        return copy
+    }
+
+    private func applyListingUpdate(_ saved: Flip) {
+        let existingReady = readyChannels
+        withAnimation {
+            listed = saved
+            photos = saved.photos ?? photos
+            draft.listedOn = saved.listedOn
+            let channels = saved.listingChannels ?? []
+            readyChannels = saved.readyToList == true
+                ? channels.map(\.channel)
+                : FlipChannel.platforms.filter { channel in
+                    channels.contains { $0.channel == channel && $0.status == .listed }
+                        || saved.listing?.prices[channel.rawValue] != nil
+                        || existingReady.contains(channel)
+                }
+        }
+        onSaved(saved)
     }
 
     @ViewBuilder
@@ -544,17 +695,48 @@ struct FlipEditorView: View {
             if !photos.isEmpty, let client = model.client {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(photos) { photo in
-                            ServerImage(client: client, url: client.flipPhotoURL(id: photo.id), pointSize: 72) {
-                                Color.secondary.opacity(0.12)
-                            }
-                            .frame(width: 72, height: 72)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .contextMenu {
+                        ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
+                            Menu {
+                                if index > 0 {
+                                    Button {
+                                        movePhoto(from: index, to: 0)
+                                    } label: {
+                                        Label("Make cover", systemImage: "star")
+                                    }
+                                    Button {
+                                        movePhoto(from: index, to: index - 1)
+                                    } label: {
+                                        Label("Move earlier", systemImage: "arrow.left")
+                                    }
+                                }
+                                if index < photos.count - 1 {
+                                    Button {
+                                        movePhoto(from: index, to: index + 1)
+                                    } label: {
+                                        Label("Move later", systemImage: "arrow.right")
+                                    }
+                                }
+                                Divider()
                                 Button(role: .destructive) {
                                     deletePhoto(photo)
                                 } label: {
                                     Label("Delete photo", systemImage: "trash")
+                                }
+                            } label: {
+                                ZStack(alignment: .topLeading) {
+                                    ServerImage(client: client, url: client.flipPhotoURL(id: photo.id), pointSize: 72) {
+                                        Color.secondary.opacity(0.12)
+                                    }
+                                    .frame(width: 72, height: 72)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    if index == 0 {
+                                        Text("Cover")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(.ultraThinMaterial, in: Capsule())
+                                            .padding(3)
+                                    }
                                 }
                             }
                         }
@@ -574,7 +756,7 @@ struct FlipEditorView: View {
         } header: {
             Text(verbatim: "Listing photos · \(photos.count) of \(Self.maxPhotos)")
         } footer: {
-            Text("Saved to Scout right away; the browser extension and connected MCP agents attach them on OLX, Allegro Lokalnie and Vinted. The first one is the cover. Long-press a photo to delete it. Listing text, prices and delivery are edited on the web Flips page.")
+            Text("Saved to Scout right away; the browser extension and connected MCP agents attach them on OLX, Allegro Lokalnie and Vinted. First photo is the cover; tap a photo to reorder or delete it.")
         }
     }
 
@@ -603,6 +785,13 @@ struct FlipEditorView: View {
                     }
                 }
             }
+            if !readyChannels.isEmpty, !gaps.isEmpty {
+                Button {
+                    editingListing = true
+                } label: {
+                    Label("Complete listing draft", systemImage: "megaphone")
+                }
+            }
             Button {
                 markReady()
             } label: {
@@ -621,7 +810,7 @@ struct FlipEditorView: View {
             Text(isReady ? "Ready to list" : "List with an agent")
         } footer: {
             if !readyChannels.isEmpty, !gaps.isEmpty {
-                Text(verbatim: ReadyToList.message(gaps) + " Write the listing text and prices on the web Flips page.")
+                Text(verbatim: ReadyToList.message(gaps))
             } else {
                 Text("A connected MCP agent reads this draft, posts the listing on each picked marketplace, and sends the link back here. Editing the listing creates a new revision so the agent checks in again; Retry queues failed and declined marketplaces again.")
             }
@@ -677,16 +866,55 @@ struct FlipEditorView: View {
             }
             for item in items {
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self), let jpeg = Self.listingJPEG(from: data) else {
+                    guard let data = try await item.loadTransferable(type: Data.self), let jpeg = flipListingJPEG(from: data) else {
                         error = "One of the photos couldn't be read."
                         continue
                     }
                     let photo = try await client.uploadFlipPhoto(flipId: flipID, jpeg: jpeg)
-                    withAnimation { photos.append(photo) }
+                    withAnimation {
+                        photos.append(photo)
+                        listed?.photos = photos
+                    }
+                    if let listed { onSaved(listed) }
                     model.play(.success)
                 } catch {
                     self.error = error.localizedDescription
                 }
+            }
+        }
+    }
+
+    private func movePhoto(from source: Int, to destination: Int) {
+        guard source != destination,
+              photos.indices.contains(source),
+              photos.indices.contains(destination),
+              let client = model.client,
+              let flipID = request.flipID
+        else { return }
+        let previous = photos
+        var next = photos
+        let moved = next.remove(at: source)
+        next.insert(moved, at: destination)
+        withAnimation {
+            photos = next
+            listed?.photos = next
+        }
+        error = nil
+        Task { @MainActor in
+            do {
+                let updated = try await client.orderFlipPhotos(flipId: flipID, ids: next.map(\.id))
+                withAnimation {
+                    listed = updated
+                    photos = updated.photos ?? next
+                }
+                onSaved(updated)
+                model.play(.selection)
+            } catch {
+                withAnimation {
+                    photos = previous
+                    listed?.photos = previous
+                }
+                self.error = error.localizedDescription
             }
         }
     }
@@ -696,27 +924,17 @@ struct FlipEditorView: View {
         Task { @MainActor in
             do {
                 try await client.deleteFlipPhoto(id: photo.id)
-                withAnimation { photos.removeAll { $0.id == photo.id } }
+                withAnimation {
+                    photos.removeAll { $0.id == photo.id }
+                    listed?.photos = photos
+                }
+                if let listed { onSaved(listed) }
                 model.play(.impact)
                 model.refresh()
             } catch {
                 self.error = error.localizedDescription
             }
         }
-    }
-
-    /// Upright JPEG, at most 2000 px on the long edge: the marketplaces resize
-    /// larger photos anyway, and HEIC from the camera becomes JPEG here.
-    private static func listingJPEG(from data: Data) -> Data? {
-        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
-        let scale = min(1, 2000 / max(image.size.width, image.size.height))
-        let size = CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
-        return rendered.jpegData(compressionQuality: 0.85)
     }
 
     private func listedBinding(_ channel: FlipChannel) -> Binding<Bool> {

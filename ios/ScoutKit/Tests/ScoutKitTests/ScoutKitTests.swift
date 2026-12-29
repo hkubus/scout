@@ -1134,6 +1134,106 @@ final class FlipTests: XCTestCase {
         XCTAssertEqual(after.flips.count, 4)
         XCTAssertEqual(after.feePresets[.olx].percent, 8)
     }
+
+    func testFlipListingPricingAndStrictEncoding() throws {
+        // Pricing suggestions and 9.99 rounding mirror src/profit.ts.
+        let allegro = FeePresets.defaults[.allegroLokalnie]
+        XCTAssertEqual(Profit.suggestedListingPrice(receive: 1_450, preset: allegro), 1_525)
+        XCTAssertEqual(Profit.suggestedListingPrice(receive: 1_450, preset: FeePresets.defaults[.olx]), 1_450)
+        XCTAssertNil(Profit.suggestedListingPrice(receive: 0, preset: allegro))
+        XCTAssertEqual(Profit.roundToNines(1_450), 1_449.99)
+        XCTAssertEqual(Profit.roundToNines(1_525), 1_529.99)
+        XCTAssertEqual(Profit.roundToNines(4.5), 4.5)
+
+        // Condition labels & marketplace mapping.
+        XCTAssertEqual(ListingCondition.likeNew.label, "Used, like new")
+        XCTAssertEqual(ListingCondition.likeNew.marketplaceLabel(for: .vinted), "Bardzo dobry")
+        XCTAssertEqual(ParcelSize.medium.label, "Medium (a larger box)")
+
+        // Strict server Zod schema: condition, basePrice, parcelSize must be JSON null when nil;
+        // empty category must be omitted; invalid prices must be stripped.
+        let listing = FlipListing(
+            title: "  Sony WH-1000XM5  ",
+            description: "Works great.",
+            condition: nil,
+            category: "   ",
+            prices: ["OLX": 899, "Allegro Lokalnie": 0, "Unknown": 500],
+            basePrice: nil,
+            delivery: FlipDelivery(shipping: true, pickup: false, parcelSize: nil)
+        ).normalized()
+        let encoded = try JSONEncoder().encode(listing)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["title"] as? String, "Sony WH-1000XM5")
+        XCTAssertTrue(json["condition"] is NSNull, "server expects explicit null for unset condition")
+        XCTAssertTrue(json["basePrice"] is NSNull, "server expects explicit null for unset basePrice")
+        XCTAssertFalse(json.keys.contains("category"), "server rejects null category; unset must be omitted")
+        XCTAssertEqual(json["prices"] as? [String: Double], ["OLX": 899])
+        let delivery = try XCTUnwrap(json["delivery"] as? [String: Any])
+        XCTAssertEqual(delivery["shipping"] as? Bool, true)
+        XCTAssertEqual(delivery["pickup"] as? Bool, false)
+        XCTAssertTrue(delivery["parcelSize"] is NSNull, "server expects explicit null for unset parcelSize")
+        XCTAssertEqual(listing.copyableText, "Sony WH-1000XM5\n\nWorks great.")
+    }
+
+    func testFlipListingDraftSaveAndPhotoOrderInDemo() async throws {
+        let client = ScoutClient(baseURL: DemoTransport.baseURL, transport: DemoTransport())
+        // 1. Draft with AI from notes on a manually added flip (no listingKey).
+        let manual = try await client.createFlip(FlipDraft(title: "Corsair RM850x", buyChannel: .olx, buyPrice: 300, note: "Full modular cables"))
+        let drafted = try await client.draftFlipListing(flipId: manual.id, notes: ListingDraftNotes(title: "Corsair RM850x 850W", description: "Silent fan", condition: ListingCondition.likeNew.rawValue))
+        XCTAssertEqual(drafted.draft.method, "ai")
+        XCTAssertNil(drafted.draft.source)
+        XCTAssertEqual(drafted.photosAdded, 0)
+        XCTAssertTrue(drafted.draft.description.contains("Corsair RM850x"))
+        XCTAssertEqual(drafted.draft.condition, ListingCondition.likeNew.rawValue)
+
+        // 2. Save the full listing draft.
+        let listing = FlipListing(
+            title: drafted.draft.title,
+            description: drafted.draft.description,
+            condition: drafted.draft.condition,
+            category: "Zasilacze",
+            prices: ["OLX": 449.99, "Allegro Lokalnie": 469.99],
+            basePrice: 450,
+            delivery: FlipDelivery(shipping: true, pickup: true, parcelSize: ParcelSize.medium.rawValue)
+        )
+        let saved = try await client.saveFlipListing(flipId: manual.id, listing: listing)
+        XCTAssertEqual(saved.listing?.title, drafted.draft.title)
+        XCTAssertEqual(saved.listing?.category, "Zasilacze")
+        XCTAssertEqual(saved.listing?.prices["OLX"], 449.99)
+        XCTAssertEqual(saved.listing?.delivery?.parcelSize, "medium")
+
+        // 3. Upload two photos, fetch bytes, and reorder them.
+        let p1 = try await client.uploadFlipPhoto(flipId: manual.id, jpeg: Data([0xFF, 0xD8, 0xFF, 0xE0, 1]))
+        let p2 = try await client.uploadFlipPhoto(flipId: manual.id, jpeg: Data([0xFF, 0xD8, 0xFF, 0xE0, 2]))
+        let downloaded = try await client.serverData(client.flipPhotoURL(id: p1.id))
+        XCTAssertEqual(downloaded, Data([0xFF, 0xD8, 0xFF, 0xE0, 1]))
+        let reordered = try await client.orderFlipPhotos(flipId: manual.id, ids: [p2.id, p1.id])
+        XCTAssertEqual(reordered.photos?.map(\.id), [p2.id, p1.id])
+
+        // 4. Mark ready, then verify server refuses edits that introduce gaps while ready.
+        let ready = try await client.markReadyToList(flipId: manual.id, channels: [.olx, .vinted])
+        XCTAssertEqual(ready.readyToList, true)
+        do {
+            var incomplete = listing
+            incomplete.description = ""
+            _ = try await client.saveFlipListing(flipId: manual.id, listing: incomplete)
+            XCTFail("saving an incomplete draft while ready should fail")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("a description"))
+        }
+
+        // 5. Draft from a Scout-tracked flip (with listingKey) auto-imports a photo when none exist.
+        let tracked = try await client.createFlip(FlipDraft(title: "RTX 3080", listingKey: "OLX:12345", buyChannel: .olx, buyPrice: 1500))
+        let trackedDraft = try await client.draftFlipListing(flipId: tracked.id)
+        XCTAssertNotNil(trackedDraft.draft.source)
+        XCTAssertEqual(trackedDraft.photosAdded, 1)
+        XCTAssertEqual(trackedDraft.flip.photos?.count, 1)
+
+        // 6. Clearing a listing draft sends JSON null and succeeds when not ready to list.
+        _ = try await client.cancelReadyToList(flipId: manual.id)
+        let cleared = try await client.saveFlipListing(flipId: manual.id, listing: nil)
+        XCTAssertNil(cleared.listing)
+    }
 }
 
 final class ListingSignalTests: XCTestCase {
