@@ -1,4 +1,4 @@
-const api = globalThis.browser;
+const api = globalThis.browser ?? globalThis.chrome;
 const form = document.getElementById("form");
 const serverUrl = document.getElementById("serverUrl");
 const apiToken = document.getElementById("apiToken");
@@ -23,11 +23,12 @@ form.addEventListener("submit", async (event) => {
     result.textContent = "Enter the address you open Scout at, e.g. https://scout.example.com.";
     return;
   }
-  // Firefox asks once for access to the Scout server; the marketplaces were
-  // granted at install.
+  // The browser asks once for access to the Scout server; the marketplaces
+  // were granted at install. Chromium MV3 allows the request because the
+  // manifest lists http://*/* and https://*/* as optional host permissions.
   const granted = await api.permissions.request({ origins: [`${origin}/*`] });
   if (!granted) {
-    result.textContent = "Firefox needs permission to reach your Scout server.";
+    result.textContent = "The browser needs permission to reach your Scout server. Accept the permission prompt and save again.";
     return;
   }
   await api.storage.local.set({ serverUrl: origin, apiToken: apiToken.value.trim(), parcelSize: parcelSize.value });

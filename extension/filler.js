@@ -5,7 +5,7 @@
 // redesign degrades to "fill that field yourself" instead of breaking.
 
 (() => {
-  const api = globalThis.browser;
+  const api = globalThis.browser ?? globalThis.chrome;
   if (!api?.runtime?.sendMessage || globalThis.__scoutListingHelper) return;
   globalThis.__scoutListingHelper = true;
 

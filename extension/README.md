@@ -1,4 +1,4 @@
-# Scout listing helper (Firefox)
+# Scout listing helper
 
 Fills the OLX, Allegro Lokalnie and Vinted "add listing" forms from a flip in
 your Scout server: title, description, price, condition, and photos. **You
@@ -20,8 +20,8 @@ submits a form, so the marketplaces see you listing from your own browser.
    (at most 2000 px) and can also be added from the iOS app, in the flip's
    editor.
 2. Install the extension (see below), open its **Options**, and enter your
-   Scout address and one of the server's `SCOUT_API_TOKENS`. Firefox asks once
-   for access to that address. Scout must have sign-in enabled, since the
+   Scout address and one of the server's `SCOUT_API_TOKENS`. The browser asks
+   once for access to that address. Scout must have sign-in enabled, since the
    extension authenticates with the token.
 
 ## Use
@@ -81,6 +81,8 @@ avoids the bot checks an automated browser runs into.
 
 ## Install
 
+### Firefox
+
 Firefox only runs signed add-ons permanently.
 
 - **Try it:** open `about:debugging#/runtime/this-firefox`, click **Load
@@ -95,11 +97,25 @@ Firefox only runs signed add-ons permanently.
   `xpinstall.signatures.required` to `false` in `about:config` and install the
   zip from `npm run extension:build`.
 
-`npm run extension:lint` checks the extension with Mozilla's linter.
+### Chromium and Helium
+
+Chromium-based browsers load the Manifest V3 build unpacked:
+
+1. Run `npm run extension:build:chrome` to build `dist-extension-chrome/`.
+2. Open `chrome://extensions`, turn on **Developer mode**, and click **Load
+   unpacked**.
+3. Pick the `dist-extension-chrome/` directory. The Scout icon appears in the
+   toolbar; pin it to keep it handy.
+
+The same directory loads in Helium and other Chromium-based browsers. The
+Firefox build (`npm run extension:build`, Manifest V2) stays in
+`dist-extension/`.
+
+`npm run extension:lint` checks the Firefox manifest with Mozilla's linter.
 
 ## Privacy
 
-The API token is stored in this Firefox profile and only sent to your Scout
-address, from the extension's background page. The marketplace pages never
+The API token is stored in this browser profile and only sent to your Scout
+address, from the extension's background script. The marketplace pages never
 see it; they only receive the listing text and photos of the flip you chose.
 The extension collects no data for anyone else.

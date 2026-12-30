@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Scout listing helper",
+  "version": "0.6.0",
+  "description": "Fills OLX, Allegro Lokalnie and Vinted listing forms from a flip in your Scout server. You check each form and publish it yourself.",
+  "icons": { "48": "icon-48.png", "96": "icon-96.png", "128": "icon-128.png" },
+  "permissions": [
+    "storage",
+    "tabs",
+    "downloads",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "https://www.olx.pl/*",
+    "https://allegrolokalnie.pl/*",
+    "https://www.vinted.pl/*"
+  ],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Scout listing helper",
+    "default_popup": "popup.html",
+    "default_icon": { "48": "icon-48.png", "96": "icon-96.png", "128": "icon-128.png" }
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "content_scripts": [
+    {
+      "matches": ["https://www.olx.pl/*", "https://allegrolokalnie.pl/*", "https://www.vinted.pl/*"],
+      "js": ["filler.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

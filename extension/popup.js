@@ -1,6 +1,6 @@
 // Lists unsold flips; each marketplace button opens that site's listing form
 // in a new tab, where the content script offers to fill it.
-const api = globalThis.browser;
+const api = globalThis.browser ?? globalThis.chrome;
 const PLATFORMS = ["OLX", "Allegro Lokalnie", "Vinted"];
 const content = document.getElementById("content");
 

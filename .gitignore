@@ -2,6 +2,7 @@ node_modules
 dist
 dist-server
 dist-extension
+dist-extension-chrome
 data
 .env
 *.log

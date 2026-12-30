@@ -3,7 +3,7 @@
 // each marketplace tab the flip it should fill. Content scripts never see the
 // token; they only get the listing text and photo bytes.
 
-const api = globalThis.browser;
+const api = globalThis.browser ?? globalThis.chrome;
 
 /** The "add a listing" page of each marketplace. */
 const FORM_URLS = {
@@ -66,6 +66,17 @@ function base64(buffer) {
   return btoa(binary);
 }
 
+// MV3 service workers have no URL.createObjectURL, so downloads there use
+// data: URLs; Firefox keeps the blob: URLs it has always used.
+async function downloadUrl(blob) {
+  if (typeof URL.createObjectURL === "function") {
+    const url = URL.createObjectURL(blob);
+    return { url, revoke: () => setTimeout(() => URL.revokeObjectURL(url), 60_000) };
+  }
+  const type = blob.type || "application/octet-stream";
+  return { url: `data:${type};base64,${base64(await blob.arrayBuffer())}`, revoke: () => {} };
+}
+
 const extension = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 
 async function photoPayloads(flip) {
@@ -123,11 +134,11 @@ const handlers = {
     const folder = `Scout/${flip.title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || `flip-${flip.id}`}`;
     for (const [index, photo] of flip.photos.entries()) {
       const blob = await (await scout(`/api/flip-photos/${photo.id}`)).blob();
-      const url = URL.createObjectURL(blob);
+      const { url, revoke } = await downloadUrl(blob);
       try {
         await api.downloads.download({ url, filename: `${folder}/${index + 1}.${extension[photo.mime] || "jpg"}`, conflictAction: "overwrite" });
       } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        revoke();
       }
     }
     return { count: flip.photos.length };
@@ -188,21 +199,28 @@ async function finishRecording(_message, sender) {
   if (job?.mode !== "record") throw new Error("This tab is not recording.");
   const { version } = api.runtime.getManifest();
   const recording = { kind: "scout-form-recording", extension: version, channel: job.channel, startedAt: job.startedAt, finishedAt: new Date().toISOString(), steps: job.steps, clicks: job.clicks };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(recording, null, 1)], { type: "application/json" }));
+  // TextEncoder keeps the JSON UTF-8 safe on its way into the base64 data URL.
+  const bytes = new TextEncoder().encode(JSON.stringify(recording, null, 1));
+  const { url, revoke } = await downloadUrl(new Blob([bytes], { type: "application/json" }));
   const stamp = recording.finishedAt.slice(0, 16).replace(/[:T]/g, "-");
   const filename = `Scout/form-recordings/${job.channel.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${stamp}.json`;
   try {
     await api.downloads.download({ url, filename, conflictAction: "uniquify" });
   } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    revoke();
   }
   await clearJob(sender.tab.id);
   return { filename, steps: job.steps.length };
 }
 
-api.runtime.onMessage.addListener((message, sender) => {
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = message && handlers[message.type];
-  if (!handler) return undefined;
+  if (!handler) return false;
   // Errors come back as data: rejected promises lose their message in transit.
-  return handler(message, sender).then((result) => ({ ok: true, result }), (error) => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+  // The sendResponse + return true pattern works in both Chromium MV3 and Firefox.
+  handler(message, sender).then(
+    (result) => sendResponse({ ok: true, result }),
+    (error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+  );
+  return true;
 });

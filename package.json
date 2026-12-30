@@ -23,7 +23,8 @@
     "typecheck": "tsc --noEmit",
     "audit": "npm audit --omit=dev",
     "extension:lint": "npx --yes web-ext@8 lint --source-dir extension",
-    "extension:build": "npx --yes web-ext@8 build --source-dir extension --artifacts-dir dist-extension --overwrite-dest"
+    "extension:build": "npx --yes web-ext@8 build --source-dir extension --artifacts-dir dist-extension --overwrite-dest",
+    "extension:build:chrome": "node scripts/build-chrome-extension.mjs"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",
